@@ -44,7 +44,7 @@ test "evento completo" {
     assert t.legs.len() == 1
     assert_leg(t.legs[0], "P5 7660", "MDE", "BGA", at(2026, 12, 25, 8, 47), at(2026, 12, 25, 8, 47))
     assert t.departs_co == at(2026, 12, 25, 8, 47)
-    assert t.pax.len() == 2 && t.pax[0] == "PEREZ GOMEZ/ANA MARIA" && t.pax[1] == "GOMEZ/ANA (niña)"
+    assert t.pax.len() == 2 && t.pax[0] == "PEREZ GOMEZ/ANA MARIA" && t.pax[1] == "GOMEZ/ANA"
     assert t.source == "Over"
     assert t.url == "https://www.avianca.com"
     assert t.note == ""
@@ -211,7 +211,7 @@ test "origen de la reserva" {
 test "pasajeros" {
     let title = "✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BGA→PTY)"
     let a = only(title, "20261224T120000", "Pasajeros: LOPEZ/JUAN\\; GOMEZ/ANA (niña)")?
-    assert a.pax.len() == 2 && a.pax[1] == "GOMEZ/ANA (niña)"
+    assert a.pax.len() == 2 && a.pax[1] == "GOMEZ/ANA"
     let b = only(title, "20261224T120000", "Pasajeros: PEREZ\\, ANA MR\\; ROMO\\, LUIS MR")?
     assert b.pax.len() == 2 && b.pax[0] == "PEREZ, ANA MR" && b.pax[1] == "ROMO, LUIS MR"
     for key in ["Pasajera", "Pasajeras", "Pasajero"] {
@@ -384,7 +384,7 @@ test "aclaraciones entre paréntesis en los pasajeros" {
     let f = parse(calendar(event("✈️ Check-in WINGO · LOPEZ/JUAN +1 · QWE12R (Regreso BAQ→BGA)", "20261231T174300", "Vuelo: P5 7665 BAQ→BGA · 03 ene 2027 17:43\\nPasajeros: LOPEZ/JUAN (ADT)\\; RUIZ/CLARA (la ida tiene 4\\; confirmar los otros 2)")))
     assert f.trips.len() == 1
     let t = f.trips[0]
-    assert t.pax.len() == 2 && t.pax[0] == "LOPEZ/JUAN (ADT)" && t.pax[1] == "RUIZ/CLARA"
+    assert t.pax.len() == 2 && t.pax[0] == "LOPEZ/JUAN" && t.pax[1] == "RUIZ/CLARA"
 }
 
 priv fn one(title: str, body: str) -> model.Trip {
@@ -424,4 +424,41 @@ test "qué cuenta como check-in de vuelo" {
     assert parse(calendar(event("Check-in Hotel Mar Azul", "20261226T120000", ""))).trips.is_empty()
     assert one("Check-In Avianca · LOPEZ/ANA · QWE12R (Ida BGA→BOG)", "Check-in: https://www.avianca.com/es, abre 24 h antes").airline == "AVIANCA"
     assert one("CHECK-IN COPA · LOPEZ/ANA · QWE12R (Ida BGA→BOG)", "Check-in: https://www.copaair.com/x.").url == "https://www.copaair.com/x"
+}
+
+test "el total de pasajeros sale de cualquier forma de escribirlo" {
+    let cases: Vec<(str, u64)> = [("(2A+1M)", 3), ("(4A + 3M)", 7), ("(4A)", 4), ("(6 pax)", 6), ("(2 adultos + 1 niño)", 3), ("+2", 3), ("", 1)]
+    for c in cases {
+        let t = one("✈️ Check-in LATAM · PRUEBA LUNA ${c.0} · QWE12R (Ida BGA→ADZ) · Price", "")
+        assert t.holder == "PRUEBA LUNA" && t.pax_count() == c.1 && t.locator == "QWE12R" && t.source == "Price"
+    }
+    let t = one("✈️ Check-in WINGO · PRUEBA/LUZ + GIL (6 pax) · QWE12R (Ida BGA→CTG)", "")
+    assert t.holder == "PRUEBA/LUZ + GIL" && t.pax_count() == 6
+    assert one("✈️ Check-in WINGO · PRUEBA/LUZ (VIP) · QWE12R (Ida BGA→CTG)", "").holder == "PRUEBA/LUZ (VIP)"
+}
+
+test "un renglón por sentido y nombres separados por comas" {
+    let body = "Orden/Localizador: QWE12R (Over)\\nIda: AV9257 BOG→CLO · 28 dic 2026 06:40\\nRegreso: AV9712 CLO→BOG · 31 dic 2026 09:55 (evento aparte)\\nPasajeros: PRUEBA GIL ANA (ADT)\\, DEMO LUIS (ADT)"
+    let go = one("✈️ Check-in AVIANCA · PRUEBA GIL/ANA +1 · QWE12R (Ida BOG→CLO)", body)
+    assert go.legs.len() == 1 && go.departs_co == at(2026, 12, 28, 6, 40) && go.source == "Over"
+    assert go.pax.len() == 2 && go.pax[0] == "PRUEBA GIL ANA" && go.pax[1] == "DEMO LUIS"
+    let back = one("✈️ Check-in AVIANCA · PRUEBA GIL/ANA +1 · QWE12R (Regreso CLO→BOG)", body)
+    assert back.legs.len() == 1 && back.departs_co == at(2026, 12, 31, 9, 55)
+}
+
+/// Los ejemplos del protocolo de la habilidad agendar-checkin-vuelos: si cambia uno, cambia el otro.
+test "protocolo de la habilidad" {
+    let body = "Abre check-in online (Avianca: 48 h antes)\\nOrigen: Over (Loc. interno AAXXXXX)\\nLocalizador: ABC123\\nVuelos: AV 611 SVQ→MAD · 8 ene 2027 13:25 hora local (07:25 hora Colombia); AV 11 MAD→BOG · 8 ene 2027 16:20 hora local (10:20 hora Colombia)\\nPasajeros: PEREZ GOMEZ/ANA MARIA; GOMEZ/LUIS; GOMEZ/SARA\\nVerificar: saldo pendiente; horario distinto en la aerolínea\\nCheck-in: https://www.avianca.com/es/tu-reserva/check-in-online/"
+    let title = "Check-in AVIANCA · PEREZ GOMEZ/ANA MARIA +2 · ABC123 (Regreso SVQ→MAD→BOG)"
+    for c in [("✈️ ", model.Status.Pending), ("🟡 Preparado · ✈️ ", model.Status.Pending), ("⛔ Revisar · ✈️ ", model.Status.Review), ("✅ Hecho · ✈️ ", model.Status.Done)] {
+        let t = one("${c.0}$title", body)
+        assert t.status == c.1 && t.airline == "AVIANCA" && t.holder == "PEREZ GOMEZ/ANA MARIA" && t.locator == "ABC123"
+        assert t.dir is .Regreso && t.route.len() == 3 && t.pax_count() == 3 && t.pax.len() == 3
+        assert t.legs.len() == 2 && t.source == "Over" && t.note == "Verificar: saldo pendiente; horario distinto en la aerolínea"
+        assert_leg(t.legs[0], "AV 611", "SVQ", "MAD", at(2027, 1, 8, 13, 25), at(2027, 1, 8, 7, 25))
+        assert_leg(t.legs[1], "AV 11", "MAD", "BOG", at(2027, 1, 8, 16, 20), at(2027, 1, 8, 10, 20))
+    }
+    let open = one("⚠️ Check-in YA ABIERTO · COPA · GOMEZ/LUIS · ABC123 (Ida BOG→CUN) · Price", "Origen: Price (reserva 123)\\nVuelo: CM BOG→CUN · 28 dic 2026 06:10\\nPasajero: GOMEZ/LUIS")
+    assert open.airline == "COPA" && open.holder == "GOMEZ/LUIS" && open.pax_count() == 1 && open.source == "Price"
+    assert open.departs_co == at(2026, 12, 28, 6, 10)
 }

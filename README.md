@@ -12,7 +12,7 @@ Esa dirección da acceso de lectura a todo el calendario: no la compartas. La ap
 
 ## Cómo funciona
 
-- Lee los eventos cuyo título contiene «Check-in», con el formato de la habilidad *agendar-checkin-vuelos*.
+- Lee los eventos cuyo título contiene «Check-in», con el protocolo de la habilidad *agendar-checkin-vuelos*: `✈️ Check-in AEROLÍNEA · APELLIDO/NOMBRE +N · LOCALIZADOR (Ida BGA→BOG)`. `+N` son los acompañantes del titular; no se distinguen adultos y menores.
 - Se actualiza cada 5 minutos y al pulsar el botón de recarga. Google puede tardar en reflejar cambios en el iCal.
 - Al abrir no hay ninguna ruta ni reserva elegida: el mapa muestra todas las rutas del filtro y el listado ocupa todo el panel.
 - Pulsa un pasajero para resaltar su recorrido en el mapa, o pulsa una ruta del mapa para ver en el listado solo a quienes viajan en ella (ida y regreso cuentan como la misma ruta). Para quitar el filtro, pulsa la etiqueta con la ✕ o la misma ruta.

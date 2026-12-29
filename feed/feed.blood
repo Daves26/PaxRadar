@@ -14,7 +14,6 @@ pub struct Feed {
 
 priv const MAX_LEGS: u64 = 16
 priv const MAX_CODES: u64 = 12
-priv const MAX_ASIDE: u64 = 16
 const MAX_PAX: u64 = 200
 priv const MAX_NOTE: u64 = 400
 priv const MAX_FIELD: u64 = 200
@@ -358,6 +357,14 @@ priv fn first_status(d: [u8]) -> model.Status {
 }
 
 priv fn read_holder(seg: [u8], mut t: model.Trip) {
+    if seg.rfind_byte('(') is .Some(p) {
+        let total = group_size(seg[p..])
+        if total > 0 {
+            t.extra = total - 1
+            t.holder = text(seg[0..p].trim_ascii(), MAX_FIELD)
+            return
+        }
+    }
     if seg.rfind_byte('+') is .Some(p) {
         let i = p + 1
         while i < seg.len() && seg[i] == ' ' { i += 1 }
@@ -370,6 +377,26 @@ priv fn read_holder(seg: [u8], mut t: model.Trip) {
         }
     }
     t.holder = text(seg, MAX_FIELD)
+}
+
+/// Total de pasajeros de "(2A+1M)", "(4A)", "(6 pax)" o "(2 adultos + 1 menor)"; 0 si el paréntesis dice otra cosa.
+priv fn group_size(d: [u8]) -> u64 {
+    if d[d.len() - 1] != ')' { return 0 }
+    let total: u64 = 0
+    let i: u64 = 1
+    while i < d.len() - 1 {
+        let e = i
+        while is_digit(d[e]) { e += 1 }
+        if e == i || e - i > 2 { return 0 }
+        total += digits(d, i, e - i).to_u64()
+        i = e
+        while d[i] == ' ' { i += 1 }
+        let w = i
+        while is_letter(d[i]) || d[i] >= 0x80 { i += 1 }
+        if i == w { return 0 }
+        while d[i] == ' ' || d[i] == '+' { i += 1 }
+    }
+    total
 }
 
 /// Dónde empieza "(Regreso MDE→BGA)" dentro de un segmento; el largo del segmento si no está.
@@ -442,7 +469,9 @@ priv fn read_description(d: [u8], mut t: model.Trip) {
         let val = if colon < n { line[colon + 1..].trim_ascii() } else { none }
         let was = block
         block = .None
-        if colon < n && (same_ci(key, "vuelo") || same_ci(key, "vuelos")) {
+        // A veces cada sentido trae su renglón; solo vale el del trayecto de este evento.
+        let own = same_ci(key, "ida") && t.dir is .Ida || same_ci(key, "regreso") && t.dir is .Regreso
+        if colon < n && (own || same_ci(key, "vuelo") || same_ci(key, "vuelos")) {
             read_legs(val, mut t)
             block = .Flights
         } else if colon < n && starts_ci(key, "pasajer") && key.len() <= 10 {
@@ -466,7 +495,7 @@ priv fn read_description(d: [u8], mut t: model.Trip) {
             let loc = find_word(line, "localizador")
             if loc < n {
                 if t.locator.len() == 0 { t.locator = locator_after(line, loc + 11) }
-                if loc == 0 {
+                if loc == 0 || loc < colon && colon < n {
                     let open = std.bytes.find_byte(line, 0, n, '(')
                     if by_locator.len() == 0 { by_locator = source_of(line[open..]) }
                 }
@@ -501,14 +530,16 @@ priv fn read_pax(d: [u8], mut t: model.Trip) {
     let commas = std.bytes.find_byte(d, 0, n, ';') == n && every_part_slashed(d)
     let at: u64 = 0
     while at < n && t.pax.len() < MAX_PAX {
-        // Dentro de un paréntesis el ';' no separa. Las aclaraciones cortas ("niña") se conservan; las frases no.
+        // Dentro de un paréntesis el ';' no separa. Las aclaraciones ("niña", "ADT") no se muestran: solo cuenta el total.
         let open = std.bytes.find_byte(d, at, n, '(')
         let end = pax_end(d, at, commas)
         let keep = end
         if open < end {
             let shut = std.bytes.find_byte(d, open, n, ')')
             end = if shut < n { pax_end(d, shut, commas) } else { n }
-            keep = if shut < n && shut - open <= MAX_ASIDE { end } else { open }
+            // "PEREZ ANA (ADT), RUIZ LUZ (ADT)": tras un paréntesis, la coma sí separa.
+            if shut + 1 < n && d[shut + 1] == ',' { end = shut + 1 }
+            keep = open
         }
         let name = d[at..keep].trim_ascii()
         if name.len() > 0 { t.pax.push(text(name, MAX_FIELD)) }
