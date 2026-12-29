@@ -1,0 +1,67 @@
+/// Lo que la app recuerda de una vez para otra: rango, aerolínea y ventana.
+namespace app
+
+pub const MIN_W: f32 = 1120.0
+pub const MIN_H: f32 = 720.0
+/// Tope razonable para un tamaño leído del disco.
+const MAX_SIDE: i64 = 16_000
+
+@derive(Eq, Show) pub struct Prefs {
+    pub range: Range = Range.Month
+    pub airline: str = ""
+    /// Tamaño sin maximizar, en puntos.
+    pub w: i64 = 1480
+    pub h: i64 = 940
+    pub max: bool = false
+}
+
+/// Un "clave=valor" por renglón. Lo desconocido se ignora al leer, así una versión nueva y otra
+/// vieja pueden compartir el archivo.
+pub fn Prefs.text(p: Prefs) -> str {
+    let range = match p.range { .Day => "day", .Week => "week", .Month => "month", .All => "all" }
+    "range=$range\nairline=${p.airline}\nw=${p.w}\nh=${p.h}\nmax=${if p.max { "1" } else { "0" }}\n"
+}
+
+/// Nunca falla: lo que no se entienda se queda con su valor de fábrica.
+pub fn read_prefs(raw: str) -> Prefs {
+    let p = Prefs {}
+    for line in raw.split("\n") {
+        let eq = line.find("=") ?? line.len()
+        if eq >= line.len() { continue }
+        let val = line[eq + 1..line.len()].trim()
+        match line[0..eq] {
+            "range" => {
+                match val { "day" => p.range = .Day, "week" => p.range = .Week, "month" => p.range = .Month, "all" => p.range = .All, _ => {} }
+            }
+            "airline" => p.airline = val.clone()
+            "w" => p.w = side(val, MIN_W, p.w)
+            "h" => p.h = side(val, MIN_H, p.h)
+            "max" => p.max = val == "1"
+            _ => {}
+        }
+    }
+    p
+}
+
+priv fn side(val: str, least: f32, other: i64) -> i64 {
+    let n = (try std.num.parse_i64(val)).ok() ?? 0
+    if n >= least.to_i64() && n <= MAX_SIDE { n } else { other }
+}
+
+pub fn Ui.prefs(s: Ui) -> Prefs {
+    Prefs { range: s.book.range, airline: s.book.airline.clone(), w: s.size.w, h: s.size.h, max: s.size.max }
+}
+
+pub fn Ui.recall(mut s: Ui, p: Prefs) {
+    s.book.range = p.range
+    s.book.airline = p.airline.clone()
+    s.size = Size { w: p.w, h: p.h, max: p.max }
+}
+
+/// Maximizada, la ventana mide lo que la pantalla: se conserva el tamaño al que volverá.
+pub fn Ui.note_size(mut s: Ui, max: bool) {
+    s.size.max = max
+    if max || s.win.w < MIN_W || s.win.h < MIN_H { return }
+    s.size.w = s.win.w.to_i64()
+    s.size.h = s.win.h.to_i64()
+}

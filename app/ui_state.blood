@@ -32,6 +32,7 @@ namespace app
     SetupUrl(str)
     SetupSave
     SetupForget
+    Autostart(bool)
     OpenGoogle
     HoverDay(u64)
     PickDay(u64)
@@ -51,7 +52,15 @@ pub struct Want {
     pub save_url: bool = false
     pub forget: bool = false
     pub clock: bool = false
+    /// La ventana cambió de tamaño: hay que ver si está maximizada.
+    pub size: bool = false
+    /// Consultar si la app arranca con Windows, o cambiarlo.
+    pub boot_read: bool = false
+    pub boot_set: Option<bool> = .None
 }
+
+/// Tamaño de la ventana sin maximizar, para la próxima vez.
+@derive(Copy, Eq, Show) pub struct Size { pub w: i64 = 1480, pub h: i64 = 940, pub max: bool = false }
 
 @derive(Eq) pub struct Stop { pub code: str, pub pax: u64, pub lon: f32, pub lat: f32, pub hot: bool }
 /// `from` y `to` son posiciones en `Ui.stops`.
@@ -76,6 +85,15 @@ pub struct Ui {
     pub sync: Sync = Sync.Idle
     pub sync_error: str = ""
     pub synced_co: i64 = 0
+    /// Fallos seguidos, y cuántos de ellos fueron un rechazo de la dirección. Ver `retry`.
+    pub fails: u64 = 0
+    pub refused: u64 = 0
+    /// Minuto del próximo intento automático.
+    pub retry_co: i64 = 0
+    /// La dirección ya no sirve: no se reintenta hasta que el usuario pegue otra o recargue a mano.
+    pub lost: bool = false
+    pub autostart: bool = false
+    pub size: Size = Size {}
     pub last_sweep: str = ""
     pub connected: bool = false
     /// "Demo" o "Archivo" cuando los datos no vienen del calendario.
@@ -294,6 +312,7 @@ pub fn update(mut s: Ui, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             if resized {
                 if s.auto_cam { s.fit() }
                 s.want.raster = true
+                s.want.size = true
             }
         }
         .Clock => s.want.clock = true
@@ -313,10 +332,11 @@ pub fn update(mut s: Ui, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 s.want.copy = loc
             }
         }
-        .Setup(on) => { s.setup = on; s.setup_error = ""; s.setup_url = "" }
+        .Setup(on) => { s.setup = on; s.setup_error = ""; s.setup_url = ""; s.want.boot_read = on }
         .SetupUrl(u) => { s.setup_url = u; s.setup_error = "" }
         .SetupSave => s.want.save_url = true
         .SetupForget => s.want.forget = true
+        .Autostart(on) => s.want.boot_set = .Some(on)
         .OpenGoogle => s.want.open = "https://calendar.google.com/calendar/u/0/r/settings"
         .HoverDay(d) => s.hover_day = d
         .PickDay(i) => pick_day(mut s, i)

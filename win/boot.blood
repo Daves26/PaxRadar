@@ -1,0 +1,56 @@
+/// Arranque con Windows y estado de la ventana.
+namespace win
+
+/// HKEY_CURRENT_USER, con el signo extendido a 64 bits como lo define Windows.
+priv const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+priv const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const RUN_NAME: str = "CheckinRadar"
+/// Windows ignora las órdenes de `Run` más largas.
+priv const MAX_RUN: u64 = 260
+
+/// ¿Arranca con Windows este mismo ejecutable? Si se movió de carpeta, la entrada vieja no cuenta.
+pub fn autostart() -> bool needs { Sys } {
+    let .Some(want) = run_command() else { return false }
+    let got: Vec<u16> = Vec.filled(MAX_RUN + 1, 0)
+    let size = (got.len() * 2).to_u32()
+    // RRF_RT_REG_SZ: solo texto, siempre terminado en NUL.
+    if Sys.reg_get(HKCU, wide(RUN_KEY), wide(RUN_NAME), 2, 0, mut got, mut size) != 0 { return false }
+    for i in 0..want.len() { if got[i] != want[i] { return false } }
+    true
+}
+
+/// `true` si al terminar quedó como se pidió.
+pub fn set_autostart(on: bool) -> bool needs { Sys } {
+    if !on {
+        let e = Sys.reg_delete(HKCU, wide(RUN_KEY), wide(RUN_NAME))
+        // 2: no había nada que quitar.
+        return e == 0 || e == 2
+    }
+    let .Some(cmd) = run_command() else { return false }
+    // REG_SZ, con el NUL incluido.
+    Sys.reg_set(HKCU, wide(RUN_KEY), wide(RUN_NAME), 1, cmd, (cmd.len() * 2).to_u32()) == 0
+}
+
+/// La ruta entre comillas y terminada en NUL: puede llevar espacios.
+priv fn run_command() -> Option<Vec<u16>> needs { Sys } {
+    let path: Vec<u16> = Vec.filled(MAX_RUN, 0)
+    let n = Sys.module_path(0, mut path, MAX_RUN.to_u32()).to_u64()
+    // Si no cabe, Windows la entrega cortada.
+    if n == 0 || n + 2 > MAX_RUN { return .None }
+    let out: Vec<u16> = Vec.with_capacity(n + 3)
+    out.push('"')
+    for i in 0..n { out.push(path[i]) }
+    out.push('"')
+    out.push(0)
+    .Some(out)
+}
+
+/// La ventana activa de esta app; 0 mientras el usuario esté en otro programa.
+pub fn front_window() -> u64 needs { Sys } { Sys.active_window() }
+
+pub fn is_maximized(window: u64) -> bool needs { Sys } { window != 0 && Sys.is_zoomed(window) != 0 }
+
+pub fn maximize(window: u64) needs { Sys } {
+    // SW_MAXIMIZE.
+    if window != 0 { let _ = Sys.show_window(window, 3) }
+}

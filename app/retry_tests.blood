@@ -1,0 +1,76 @@
+namespace app
+
+priv fn linked(synced_ago: i64) -> Ui {
+    let s = Ui { connected: true }
+    s.book.now_co = model.civil_minutes(2027, 1, 10, 9, 30)
+    s.synced_co = s.book.now_co - synced_ago
+    s
+}
+
+test "cada fallo espera más que el anterior, con tope" {
+    let last: i64 = 0
+    for n in 1..12u64 {
+        let w = retry_wait(n, .Net)
+        assert w >= last && w >= 1 && w <= 15
+        assert retry_wait(n, .Offline) <= 5
+        last = w
+    }
+    assert last == 15
+}
+
+test "tras un fallo no se insiste hasta que toca" {
+    let s = linked(5)
+    assert s.due()
+    for _ in 0..4 { s.failed("Error", .Net) }
+    assert !s.due() && !s.lost && s.sync is .Failed
+    s.book.now_co += 9
+    assert !s.due()
+    s.book.now_co += 1
+    assert s.due()
+    s.sync = .Loading
+    assert !s.due()
+}
+
+test "una descarga buena vuelve al ritmo normal" {
+    let s = linked(30)
+    s.failed("Error", .Address)
+    s.failed("Error", .Net)
+    s.trust()
+    s.sync = .Idle
+    s.synced_co = s.book.now_co
+    assert !s.due() && s.sync_error.is_empty() && s.refused == 0
+    s.book.now_co += SYNC_EVERY_MIN
+    assert s.due()
+}
+
+test "si Google rechaza la dirección deja de insistir" {
+    let s = linked(30)
+    s.failed("404", .Address)
+    s.failed("404", .Address)
+    assert !s.lost
+    s.failed("404", .Address)
+    s.book.now_co += 10_000
+    assert s.lost && !s.due()
+    // El botón de recarga sigue disponible.
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, Msg.Sync, mut cmds)
+    assert s.want.sync
+    s.trust()
+    s.sync = .Idle
+    assert !s.lost && s.due()
+}
+
+test "una dirección recién pegada que no sirve se avisa a la primera" {
+    let s = linked(0)
+    s.synced_co = 0
+    s.failed("Sin internet", .Offline)
+    assert !s.lost
+    s.failed("404", .Address)
+    assert s.lost
+}
+
+test "qué fallos apuntan a la dirección" {
+    assert fault_of(.Status { code: 404 }) == .Address && fault_of(.Status { code: 410 }) == .Address
+    assert fault_of(.Status { code: 500 }) == .Net && fault_of(.Status { code: 429 }) == .Net
+    assert fault_of(.BadUrl) == .Address && fault_of(.Offline) == .Offline && fault_of(.Timeout) == .Net
+}

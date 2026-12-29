@@ -5,6 +5,8 @@ namespace win
 
 priv const URL_FILE: str = "url"
 priv const CACHE_FILE: str = "cache"
+priv const VIEW_FILE: str = "view"
+priv const MAX_VIEW: u64 = 4096
 priv const MAX_BODY: u64 = 67_108_864
 /// Holgura para la envoltura de DPAPI sobre el contenido.
 priv const SEAL_SLACK: u64 = 65_536
@@ -39,6 +41,18 @@ pub fn load_cache() -> Option<Vec<u8>> needs { Sys } {
 pub fn save_cache(ics: [u8]) -> bool needs { Sys } {
     let .Some(dir) = data_dir() else { return false }
     save_cache_in(dir, ics)
+}
+
+/// Rango, aerolínea y ventana de la última vez. No es secreto, pero así comparte la escritura segura.
+pub fn load_view() -> Option<str> needs { Sys } {
+    let .Some(dir) = data_dir() else { return .None }
+    let .Some(raw) = read_sealed(dir, VIEW_FILE, MAX_VIEW) else { return .None }
+    (try raw.to_str()).ok()
+}
+
+pub fn save_view(text: str) -> bool needs { Sys } {
+    let .Some(dir) = data_dir() else { return false }
+    text.len() <= MAX_VIEW && write_sealed(dir, VIEW_FILE, text)
 }
 
 priv fn load_url_in(dir: [u16]) -> Option<str> needs { Sys } {

@@ -1,0 +1,44 @@
+namespace app
+
+test "las preferencias van y vuelven" {
+    let p = Prefs { range: .Week, airline: "AIR EUROPA", w: 1300, h: 800, max: true }
+    assert read_prefs(p.text()) == p
+    assert read_prefs(Prefs {}.text()) == Prefs {}
+}
+
+test "unas preferencias dañadas no rompen nada" {
+    assert read_prefs("") == Prefs {}
+    assert read_prefs("=\n==\nrange\nrange=siglo\nw=\nh=abc\nmax=si\nnuevo=1") == Prefs {}
+    // Ni ventanas diminutas ni gigantes ni números que no caben.
+    assert read_prefs("w=10\nh=-900\n") == Prefs {}
+    assert read_prefs("w=99999999\nh=99999999999999999999999\n") == Prefs {}
+    assert read_prefs("range=all\r\nw=1200\r\n") == Prefs { range: .All, w: 1200 }
+}
+
+test "la vista recordada se aplica y la búsqueda no se guarda" {
+    let s = Ui {}
+    s.book.now_co = model.civil_minutes(2027, 1, 10, 9, 30)
+    s.recall(Prefs { range: .All, airline: "COPA", w: 1200, h: 760, max: false })
+    s.refresh()
+    // Aún sin datos, la aerolínea sigue en la lista: se ve que hay un filtro y se puede quitar.
+    assert s.book.airlines.len() == 1 && s.book.airlines[0].name == "COPA"
+    s.book.trips = demo_trips(s.book.now_co)
+    s.book.query = "nadie"
+    s.refresh()
+    assert s.prefs() == Prefs { range: .All, airline: "COPA", w: 1200, h: 760, max: false }
+}
+
+test "maximizar conserva el tamaño anterior" {
+    let s = Ui {}
+    s.win.w = 1250.0
+    s.win.h = 790.0
+    s.note_size(false)
+    s.win.w = 1920.0
+    s.win.h = 1032.0
+    s.note_size(true)
+    assert s.size.w == 1250 && s.size.h == 790 && s.size.max
+    // Una medida imposible no se guarda.
+    s.win.w = 0.0
+    s.note_size(false)
+    assert s.size.w == 1250 && !s.size.max
+}

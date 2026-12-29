@@ -8,7 +8,7 @@ const SYNC_EVERY_MIN: i64 = 5
 pub enum Job {
     Cached { feed: feed.Feed, saved_co: i64 }
     Fresh { feed: feed.Feed }
-    Failed { text: str }
+    Failed { text: str, fault: Fault }
     /// La dirección nueva no se pudo guardar.
     Unsaved
     /// No se pudieron borrar los datos guardados.
@@ -26,6 +26,8 @@ priv enum Ask {
     Download { epoch: u64 }
     Connect { epoch: u64, url: str }
     Forget { epoch: u64 }
+    /// Recordar la vista. No tiene respuesta: si falla, solo se abrirá con la vista de antes.
+    View { text: str }
 }
 
 pub fn main() -> u8 {
@@ -55,8 +57,13 @@ priv fn run(mut s: Ui, live: bool) -> u8 needs { ui.WindowHost, win.Sys, std.tas
         let url = win.load_url() ?? ""
         s.connected = !url.is_empty()
         s.calendar = calendar_of(url)
+        s.recall(read_prefs(win.load_view() ?? ""))
         s.refresh()
     }
+    let kept = s.prefs()
+    // Windows solo dice cuál es la ventana cuando está activa: se apunta la primera vez.
+    let window: u64 = 0
+    let grow = s.size.max
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     let fonts = ui.app.FontSet.new()
     fonts.add(FACE_ICON, "Segoe Fluent Icons")
@@ -78,7 +85,28 @@ priv fn run(mut s: Ui, live: bool) -> u8 needs { ui.WindowHost, win.Sys, std.tas
                 if reply.epoch == epoch { finish(mut s, move reply.job) }
                 r.invalidate(ui.app.MAIN)
             }
+            if window == 0 {
+                window = win.front_window()
+                if window != 0 && grow { win.maximize(window); grow = false }
+            }
+            if s.want.size {
+                s.want.size = false
+                if !grow { s.note_size(win.is_maximized(window)) }
+            }
+            // Los filtros se guardan al cambiar; el tamaño, con el reloj, para no escribir mientras se arrastra el borde.
+            if live && (s.want.clock || s.book.range != kept.range || s.book.airline != kept.airline) { keep_view(s, mut kept, asks) }
             if s.want.clock { tick(mut s, live) }
+            if s.want.boot_set is .Some(on) {
+                s.want.boot_set = .None
+                if !live { s.say("Esto es una muestra: abre la app sin --demo ni --ics para cambiarlo") }
+                else if !win.set_autostart(on) { s.say("Windows no dejó cambiar el arranque automático") }
+                s.want.boot_read = true
+            }
+            if s.want.boot_read {
+                s.want.boot_read = false
+                s.autostart = live && win.autostart()
+                r.invalidate(ui.app.MAIN)
+            }
             if s.want.save_url || s.want.forget {
                 if !live {
                     s.setup_error = "Esto es una muestra: abre la app sin --demo ni --ics para conectar tu calendario"
@@ -130,6 +158,7 @@ priv fn run(mut s: Ui, live: bool) -> u8 needs { ui.WindowHost, win.Sys, std.tas
                 r.invalidate(ui.app.MAIN)
             }
         }
+        if live { keep_view(s, mut kept, asks) }
         // La ventana se cierra antes de esperar al hilo: una descarga lenta no la deja congelada.
         r.close()
         std.sync.Channel.close(asks)
@@ -138,6 +167,14 @@ priv fn run(mut s: Ui, live: bool) -> u8 needs { ui.WindowHost, win.Sys, std.tas
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move ch)
     0
+}
+
+/// Encarga guardar la vista si cambió desde la última vez.
+priv fn keep_view(s: Ui, mut kept: Prefs, asks: std.sync.Channel<Ask>) {
+    let now = s.prefs()
+    if now == kept { return }
+    let _ = asks.try_send(Ask.View { text: now.text() })
+    kept = now
 }
 
 /// Vive lo mismo que la ventana: espera encargos sin gastar CPU y, al cerrarse la cola, termina los pendientes.
@@ -149,6 +186,10 @@ priv fn work(asks: std.sync.Channel<Ask>, out: std.sync.Channel<Reply>) needs { 
                 .Download { epoch } => Reply { epoch, job: download() }
                 .Connect { epoch, url } => Reply { epoch, job: first_download(url) }
                 .Forget { epoch } => Reply { epoch, job: if win.forget_url() { Job.Nothing } else { Job.Unwiped } }
+                .View { text } => {
+                    let _ = win.save_view(text)
+                    continue
+                }
             }
             let _ = out.send(move reply)
         }
@@ -185,27 +226,27 @@ priv fn first_download(url: str) -> Job needs { win.Sys } {
 /// La dirección secreta se lee cifrada del disco en cada descarga; no se guarda en memoria.
 priv fn download() -> Job needs { win.Sys } {
     let url = win.load_url() ?? ""
-    if url.is_empty() { return Job.Failed { text: "No se pudo leer la dirección guardada" } }
+    if url.is_empty() { return Job.Failed { text: "No se pudo leer la dirección guardada", fault: .Address } }
     match win.fetch_calendar(url) {
         .Ok(ics) => {
-            if !feed.looks_like_ics(ics.view_of()) { return Job.Failed { text: "Google no devolvió un calendario" } }
+            if !feed.looks_like_ics(ics.view_of()) { return Job.Failed { text: "Google no devolvió un calendario", fault: .Net } }
             let copy = std.bytes.Bytes.new()
             copy.push_str("$SAVED${win.now_co()}\r\n")
             copy.push_bytes(ics.view_of())
             let _ = win.save_cache(copy.view_of())
             Job.Fresh { feed: feed.parse(ics.view_of()) }
         }
-        .Err(e) => Job.Failed { text: net_text(e) }
+        .Err(e) => Job.Failed { text: net_text(e), fault: fault_of(e) }
     }
 }
 
 pub fn net_text(e: win.NetError) -> str {
     match e {
         .BadUrl => "La dirección guardada no es válida"
-        .Offline => "Sin internet: se muestran los últimos datos"
+        .Offline => "Sin internet"
         .Timeout => "Google tardó demasiado en responder"
         .Tls => "No se pudo verificar la conexión segura"
-        .Status { code } => if code == 404 { "Google ya no reconoce la dirección secreta" } else { "Google respondió con el error $code" }
+        .Status { code } => if code == 404 || code == 410 { "Google ya no reconoce la dirección secreta" } else { "Google respondió con el error $code" }
         .TooBig => "El calendario es demasiado grande"
         .Other { code } => "Error de red $code"
     }
@@ -218,10 +259,10 @@ priv fn finish(mut s: Ui, move job: Job) {
         .Fresh { feed } => {
             adopt(mut s, move feed)
             s.sync = .Idle
-            s.sync_error = ""
+            s.trust()
             s.synced_co = s.book.now_co
         }
-        .Failed { text } => { s.sync = .Failed; s.sync_error = text }
+        .Failed { text, fault } => s.failed(text, fault)
         .Unsaved => {
             s.connected = false
             s.sync = .Idle
@@ -246,7 +287,7 @@ priv fn tick(mut s: Ui, live: bool) needs { win.Sys } {
     s.book.now_co = now
     s.refresh()
     if !s.toast.is_empty() && now > s.toast_co { s.toast = "" }
-    if live && s.connected && now - s.synced_co >= SYNC_EVERY_MIN && !(s.sync is .Loading) { s.want.sync = true }
+    if live && s.due() { s.want.sync = true }
 }
 
 priv fn check_url(mut s: Ui) -> Option<str> {
@@ -261,7 +302,7 @@ priv fn drop_data(mut s: Ui) {
     s.connected = false
     s.calendar = ""
     s.synced_co = 0
-    s.sync_error = ""
+    s.trust()
     s.last_sweep = ""
     s.book.trips = []
     s.book.chosen = ""
@@ -292,7 +333,7 @@ priv fn paint_map(mut s: Ui, mut r: ui.app.Runner<ui.app.Main, Msg>, mut px: Vec
 
 priv fn shell(s: Ui, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "Check-in Radar", ui.app.WindowSpec {
-        kind: ui.app.WindowKind.Standard { initial_size: ui.Size { w: 1480.0, h: 940.0 }, min: .Some(ui.Size { w: 1120.0, h: 720.0 }) }
+        kind: ui.app.WindowKind.Standard { initial_size: ui.Size { w: s.size.w.to_f32(), h: s.size.h.to_f32() }, min: .Some(ui.Size { w: MIN_W, h: MIN_H }) }
     })
     sh.on_change { info => Msg.Win(info) }
     sh.every("clock", std.time.seconds(20), Msg.Clock)

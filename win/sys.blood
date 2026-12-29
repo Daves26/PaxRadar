@@ -53,7 +53,14 @@ pub shareable extern service Sys {
     fn http_read(h: u64, @ptr mut to: [u8], n: u32, mut got: u32) -> i32 = "WinHttpReadData"
     fn http_close(h: u64) -> i32 = "WinHttpCloseHandle"
 
+    fn module_path(module: u64, @ptr mut out: [u16], cap: u32) -> u32 = "GetModuleFileNameW"
+    fn reg_get(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut out: [u16], mut size: u32) -> i32 = "RegGetValueW"
+    fn reg_set(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetKeyValueW"
+    fn reg_delete(root: u64, @ptr key: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+
     fn active_window() -> u64 = "GetActiveWindow"
+    fn is_zoomed(window: u64) -> i32 = "IsZoomed"
+    fn show_window(window: u64, how: i32) -> i32 = "ShowWindow"
     fn clip_open(owner: u64) -> i32 = "OpenClipboard"
     fn clip_empty() -> i32 = "EmptyClipboard"
     fn clip_set(format: u32, h: u64) -> u64 = "SetClipboardData"

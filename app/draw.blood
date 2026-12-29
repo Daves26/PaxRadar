@@ -209,13 +209,17 @@ priv fn header(s: Ui, mut v: ui.View<Msg>) {
     v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, gap: 10.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
         t(mut v, "a", "Check-in  /", 14.5, ui.FACE_REGULAR, C_MUTED)
         t(mut v, "b", tab_title(s.book), 14.5, ui.FACE_SEMIBOLD, C_TEXT)
-        let pill = v.style(ui.Style { border: .Some(ink(C_LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(9.0, 5.0) })
+        let pill = v.style(ui.Style {
+            border: .Some(if s.lost { veil(C_AMBER, 0.55) } else { ink(C_LINE) }), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(9.0, 5.0)
+            hover_bg: if s.lost { .Some(ink(C_RAISED)) } else { .None }
+        })
         v.row("live", ui.Box { w: .Hug, gap: 7.0, align: .Center, style: pill }) { mut v =>
+            if s.lost { v.on_click(Msg.Setup(true)) }
             let (rgb, text) = sync_text(s)
             dot(mut v, "d", rgb, 6.0)
             t(mut v, "l", text, 12.0, ui.FACE_REGULAR, C_TEXT)
         }
-        t_fit(mut v, "u", updated_text(s), 12.0, ui.FACE_REGULAR, C_MUTED, std.num.max(s.win.w - SIDE_W - 640.0, 120.0))
+        t_fit(mut v, "u", updated_text(s), 12.0, ui.FACE_REGULAR, C_MUTED, std.num.max(s.win.w - SIDE_W - 744.0, 120.0))
         v.space()
         segments(mut v, "range", s.book.range)
         round_button(mut v, "sync", "\u{E72C}", Msg.Sync)
@@ -235,7 +239,7 @@ priv fn sync_text(s: Ui) -> (u32, str) {
     if !s.connected { return (C_MUTED, "Sin conectar") }
     match s.sync {
         .Loading => (C_LILAC, "Actualizando")
-        .Failed => (C_AMBER, "Sin actualizar")
+        .Failed => (C_AMBER, if s.lost { "Volver a conectar" } else { "Sin actualizar" })
         .Idle => (C_GREEN, "En vivo")
     }
 }
@@ -244,7 +248,11 @@ priv fn updated_text(s: Ui) -> str {
     if !s.connected || !s.sample.is_empty() { return "" }
     let ago = s.book.now_co - s.synced_co
     let age = if s.synced_co == 0 { "" } else if ago < 1 { "ahora" } else { "hace ${span_text(ago)}" }
-    if s.sync is .Failed { return if age.is_empty() { s.sync_error.clone() } else { "${s.sync_error} · datos de $age" } }
+    if s.sync is .Failed {
+        let old = if age.is_empty() { "" } else { " · datos de $age" }
+        let next = if s.lost { "" } else { " · reintento a las ${clock(s.retry_co)}" }
+        return "${s.sync_error}$old$next"
+    }
     if age.is_empty() { "" } else { "Actualizado $age" }
 }
 
@@ -841,7 +849,8 @@ priv fn setup_panel(s: Ui, mut v: ui.View<Msg>) {
     v.col("setup", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(ink(0x141418)), border: .Some(ink(0x2E2E35)), border_w: 1.0, radius: 16.0, corners: .Squircle, pad: ui.Insets.all(26.0) })
         v.col("box", ui.Box { w: .Fixed { pt: 560.0 }, gap: 12.0, style: st }) { mut v =>
-            t(mut v, "a", "Conecta tu Google Calendar", 19.0, ui.FACE_SEMIBOLD, C_TEXT)
+            t(mut v, "a", if s.lost { "Vuelve a conectar tu Google Calendar" } else { "Conecta tu Google Calendar" }, 19.0, ui.FACE_SEMIBOLD, C_TEXT)
+            if s.lost { t(mut v, "lost", "Google ya no acepta la dirección guardada. Copia la dirección actual y pégala aquí.", 13.0, ui.FACE_REGULAR, C_AMBER) }
             t(mut v, "b", "La app solo lee los eventos «Check-in». No puede cambiar nada en tu calendario.", 13.0, ui.FACE_REGULAR, C_SOFT)
             t(mut v, "c", "1.  Abre la configuración de Google Calendar y elige tu calendario a la izquierda.", 13.0, ui.FACE_REGULAR, C_SOFT)
             t(mut v, "d", "2.  En «Integrar el calendario», copia la «Dirección secreta en formato iCal».", 13.0, ui.FACE_REGULAR, C_SOFT)
@@ -859,9 +868,24 @@ priv fn setup_panel(s: Ui, mut v: ui.View<Msg>) {
                 if s.connected { solid_button(mut v, "c", "Cerrar", true, Msg.Setup(false)) }
                 solid_button(mut v, "ok", "Conectar", false, Msg.SetupSave)
             }
+            if s.connected {
+                v.rect("hl", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(ink(C_LINE)) }) })
+                switch_row(mut v, "boot", "Abrir la app al iniciar Windows", s.autostart, Msg.Autostart(!s.autostart))
+            }
         }
     }
     v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SetupSave)
+}
+
+priv fn switch_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let hover = v.style(ui.Style { hover_bg: .Some(ink(C_RAISED)), radius: 8.0, pad: ui.Insets.xy(8.0, 7.0) })
+    v.row(key, ui.Box { align: .Center, style: hover }) { mut v =>
+        v.on_click(move msg)
+        t(mut v, "l", label, 13.0, ui.FACE_REGULAR, C_TEXT)
+        v.space()
+        let track = v.style(ui.Style { bg: .Some(ink(if on { C_VIOLET } else { 0x34343C })), radius: 10.0, pad: ui.Insets.all(3.0) })
+        v.row("sw", ui.Box { justify: if on { .End } else { .Start }, align: .Center, style: track, ..fixed(36.0, 20.0) }) { mut v => dot(mut v, "k", 0xFFFFFF, 14.0) }
+    }
 }
 
 priv fn toast(s: Ui, mut v: ui.View<Msg>) {

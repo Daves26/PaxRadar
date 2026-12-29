@@ -1,0 +1,50 @@
+/// Qué hacer cuando falla la descarga: esperar cada vez más y, si Google rechaza la dirección,
+/// dejar de insistir y pedir una nueva.
+namespace app
+
+/// `Address`: la dirección guardada ya no sirve. `Offline`: ni siquiera se llegó a Google.
+@derive(Copy, Eq, Show) pub enum Fault { Net, Offline, Address }
+
+/// Rechazos seguidos antes de darla por perdida: un 404 suelto puede ser un tropiezo de Google.
+const MAX_REFUSALS: u64 = 3
+
+pub fn fault_of(e: win.NetError) -> Fault {
+    match e {
+        .Offline => .Offline
+        .BadUrl => .Address
+        .Status { code } => if code == 404 || code == 410 { .Address } else { .Net }
+        _ => .Net
+    }
+}
+
+/// Minutos hasta el siguiente intento. Sin internet no se molesta a nadie: se prueba más a menudo
+/// para recuperar los datos en cuanto vuelva la red.
+pub fn retry_wait(fails: u64, fault: Fault) -> i64 {
+    let wait: i64 = match fails { 0 => 1, 1 => 1, 2 => 2, 3 => 5, 4 => 10, _ => 15 }
+    if fault is .Offline { std.num.min(wait, 5) } else { wait }
+}
+
+pub fn Ui.failed(mut s: Ui, text: str, fault: Fault) {
+    s.sync = .Failed
+    s.sync_error = text.clone()
+    s.fails += 1
+    if fault is .Address { s.refused += 1 }
+    // Sin ningún dato que enseñar, lo más probable es que la dirección se pegara mal: se avisa ya.
+    s.lost = s.refused >= MAX_REFUSALS || s.refused > 0 && s.synced_co == 0
+    s.retry_co = s.book.now_co + retry_wait(s.fails, fault)
+}
+
+/// Olvida los fallos: tras una descarga buena o al cambiar de calendario.
+pub fn Ui.trust(mut s: Ui) {
+    s.sync_error = ""
+    s.fails = 0
+    s.refused = 0
+    s.lost = false
+    s.retry_co = 0
+}
+
+/// ¿Toca sincronizar solo? El botón de recarga no pasa por aquí: siempre puede intentarlo.
+pub fn Ui.due(s: Ui) -> bool {
+    let now = s.book.now_co
+    s.connected && !s.lost && !(s.sync is .Loading) && now >= s.retry_co && now - s.synced_co >= SYNC_EVERY_MIN
+}
