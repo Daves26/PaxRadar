@@ -1,0 +1,288 @@
+/// Imagen del mapa: semitono de puntos sobre fondo casi negro con halo violeta.
+namespace geo
+
+/// Zona iluminada, en puntos de pantalla. `strength` de 0 a 1.
+@derive(Copy, Eq) pub struct Glow { pub x: f32, pub y: f32, pub radius: f32, pub strength: f32 }
+
+@derive(Copy) priv struct Rgb { r: f32, g: f32, b: f32 }
+
+/// Separación aproximada y radio de los puntos, en puntos lógicos. La rejilla está fija al terreno: al
+/// arrastrar el mapa los puntos viajan con él y ninguna isla gana o pierde puntos.
+priv const PITCH: f32 = 6.0
+priv const DOT: f32 = 1.35
+/// Ancho del desvanecido hacia los bordes.
+priv const FADE: f32 = 60.0
+priv const BG: Rgb = Rgb { r: 12.0, g: 12.0, b: 14.0 }
+priv const HAZE: Rgb = Rgb { r: 23.0, g: 19.0, b: 43.0 }
+priv const LAND_INK: Rgb = Rgb { r: 58.0, g: 58.0, b: 64.0 }
+priv const VIOLET: Rgb = Rgb { r: 139.0, g: 124.0, b: 246.0 }
+priv const LILAC: Rgb = Rgb { r: 196.0, g: 184.0, b: 255.0 }
+/// El halo se calcula cada `STEP` píxeles y se interpola: es tan suave que no se nota.
+priv const STEP: u64 = 16
+/// La Antártida ocuparía media imagen en Mercator y no hay vuelos.
+priv const SOUTH: f32 = -60.0
+/// Porcentaje de casilla con tierra que enciende un punto.
+priv const COVER: u64 = 34
+/// Lado máximo de la imagen (límite de textura de las GPU corrientes).
+priv const MAX_SIDE: f64 = 16_384.0
+priv const MAX_SCALE: f32 = 8.0
+/// Tramado ordenado 4x4: sin él, los pocos niveles del halo harían bandas visibles.
+priv const BAYER: [f32; 16] = [
+    0.031_25, 0.531_25, 0.156_25, 0.656_25
+    0.781_25, 0.281_25, 0.906_25, 0.406_25
+    0.218_75, 0.718_75, 0.093_75, 0.593_75
+    0.968_75, 0.468_75, 0.843_75, 0.343_75
+]
+
+priv fn sane_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 { scale.min(MAX_SCALE) } else { 1.0 }
+}
+
+/// Tamaño en píxeles de lo que escribe `raster` (cada lado, hasta 16384).
+pub fn raster_size(w: u64, h: u64, scale: f32) -> (u64, u64) {
+    let s = sane_scale(scale).to_f64()
+    let pw = (w.to_f64() * s).round().min(MAX_SIDE).to_u64()
+    let ph = (h.to_f64() * s).round().min(MAX_SIDE).to_u64()
+    (pw, ph)
+}
+
+/// Dibuja el mapa en `out` como RGBA8 opaco. Reutiliza la capacidad de `out`.
+pub fn raster(cam: Camera, w: u64, h: u64, scale: f32, glows: [Glow], mut out: Vec<u8>) {
+    let (pw, ph) = raster_size(w, h, scale)
+    let len = pw * ph * 4
+    if len == 0 {
+        out.clear()
+        return
+    }
+    // El fondo se escribe en bloques de 16 píxeles y cada fila pisa lo que se pasó la anterior;
+    // la última necesita este sobrante.
+    out.resize_u8(len + STEP * 4, 0)
+    let s = sane_scale(scale)
+    background(pw, ph, s, glows, mut out.items.slice_mut(0, len + STEP * 4))
+    out.truncate(len)
+    dots(sane(cam), pw, ph, s, glows, mut out.items.slice_mut(0, len))
+}
+
+/// 0 en el borde y 1 desde `FADE` puntos hacia dentro (menos si la imagen es pequeña).
+priv fn edge(at: f32, side: f32) -> f32 {
+    std.f32.smoothstep(0.0, FADE.min(side * 0.25).max(0.001), at.min(side - at))
+}
+
+/// Caída suave de 1 en el centro a 0 en `radius`, con derivada nula en ambos.
+priv fn falloff(g: Glow, x: f32, y: f32, radius: f32) -> f32 {
+    let dx = x - g.x
+    let dy = y - g.y
+    let q = 1.0 - (dx * dx + dy * dy) / (radius * radius)
+    if q > 0.0 { q * q * g.strength } else { 0.0 }
+}
+
+priv fn background(pw: u64, ph: u64, s: f32, glows: [Glow], mut px: [u8]) {
+    let nx = (pw + STEP - 1) / STEP
+    let ny = (ph + STEP - 1) / STEP
+    let wf = pw.to_f32() / s
+    let hf = ph.to_f32() / s
+    let cell = STEP.to_f32() / s
+    // Dos filas de nodos bastan: se avanza por la imagen de arriba abajo.
+    let top: Vec<f32> = Vec.filled<f32>(nx + 1, 0.0)
+    let low: Vec<f32> = Vec.filled<f32>(nx + 1, 0.0)
+    let low_lit = haze_row(0.0, wf, hf, cell, glows, mut low)
+    let ramp = std.simd.f32x8.from_array([0.0, 0.0625, 0.125, 0.1875, 0.25, 0.3125, 0.375, 0.4375])
+    let half = std.simd.f32x8.splat(0.5)
+    let flat = std.simd.u32x8.splat(0xff0e_0c0c)
+    for band in 0..ny {
+        std.mem.swap(mut top, mut low)
+        let top_lit = low_lit
+        low_lit = haze_row((band + 1).to_f32() * cell, wf, hf, cell, glows, mut low)
+        let lit = top_lit || low_lit
+        let y0 = band * STEP
+        for y in y0..std.num.min(y0 + STEP, ph) {
+            let row = y * pw * 4
+            let v = (y - y0).to_f32() / STEP.to_f32()
+            let d = (y & 3) * 4
+            let noise = std.simd.f32x8.from_array([
+                BAYER[d], BAYER[d + 1], BAYER[d + 2], BAYER[d + 3], BAYER[d], BAYER[d + 1], BAYER[d + 2], BAYER[d + 3]
+            ])
+            let right = top[0] + (low[0] - top[0]) * v
+            for i in 0..nx {
+                let at = row + i * STEP * 4
+                let left = right
+                if lit { right = top[i + 1] + (low[i + 1] - top[i + 1]) * v }
+                if left == 0.0 && right == 0.0 {
+                    std.simd.u32x8.store(flat, mut px, at)
+                    std.simd.u32x8.store(flat, mut px, at + 32)
+                } else {
+                    let base = std.simd.f32x8.splat(left)
+                    let rise = std.simd.f32x8.splat(right - left)
+                    let t0 = std.simd.f32x8.fma(rise, ramp, base)
+                    let t1 = std.simd.f32x8.fma(rise, ramp + half, base)
+                    std.simd.u32x8.store(haze_px(t0, noise), mut px, at)
+                    std.simd.u32x8.store(haze_px(t1, noise), mut px, at + 32)
+                }
+            }
+        }
+    }
+}
+
+/// Ocho píxeles de fondo con la mezcla `t` hacia el violeta.
+@inline(always)
+priv fn haze_px(t: simd<f32, 8>, noise: simd<f32, 8>) -> simd<u32, 8> {
+    let r = std.simd.f32x8.to_u32(std.simd.f32x8.fma(t, std.simd.f32x8.splat(HAZE.r - BG.r), noise + std.simd.f32x8.splat(BG.r)))
+    let g = std.simd.f32x8.to_u32(std.simd.f32x8.fma(t, std.simd.f32x8.splat(HAZE.g - BG.g), noise + std.simd.f32x8.splat(BG.g)))
+    let b = std.simd.f32x8.to_u32(std.simd.f32x8.fma(t, std.simd.f32x8.splat(HAZE.b - BG.b), noise + std.simd.f32x8.splat(BG.b)))
+    r | g << std.simd.u32x8.splat(8) | b << std.simd.u32x8.splat(16) | std.simd.u32x8.splat(0xff00_0000)
+}
+
+/// Intensidad del halo en una fila de nodos. Devuelve si hay algo que pintar.
+priv fn haze_row(y: f32, wf: f32, hf: f32, cell: f32, glows: [Glow], mut row: Vec<f32>) -> bool {
+    let fade = edge(y, hf)
+    let lit = false
+    for i in 0..row.len() {
+        let x = i.to_f32() * cell
+        let t: f32 = 0.0
+        for g in glows { t += falloff(g, x, y, haze_radius(g)) }
+        // `max` descarta también los NaN de un brillo mal formado.
+        t = t.max(0.0).min(1.0) * fade * edge(x, wf)
+        row[i] = t
+        if t > 0.0 { lit = true }
+    }
+    lit
+}
+
+/// El halo se extiende más que el brillo de los puntos.
+priv fn haze_radius(g: Glow) -> f32 { (g.radius * 1.8).max(40.0) }
+
+/// `col` ya viene en [0, 1440).
+priv fn is_land(col: u64, row: u64) -> bool {
+    if col > 1439 || row > 719 { return false }
+    LAND[row * 180 + col / 8] >> (7 - col % 8).to_u8() & 1 == 1
+}
+
+priv fn cell_row(lat: f32) -> u64 { ((90.0 - lat) * 4.0).to_u64() }
+
+/// Tierra en el centro del punto o en más de un tercio de su casilla. Solo con el centro, de lejos
+/// desaparecerían Panamá, Cuba o Florida, más estrechas que la separación entre puntos.
+priv fn land_near(cols: [u64], rows: [u64]) -> bool {
+    let n = cols.len()
+    if is_land(cols[n / 2], rows[n / 2]) { return true }
+    let hits: u64 = 0
+    for r in rows {
+        for c in cols {
+            if is_land(c, r) { hits += 1 }
+        }
+    }
+    hits * 100 > n * n * COVER
+}
+
+priv fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    Rgb { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+/// Rejilla anclada al mundo: la columna 0 empieza en 180W y la fila 0 en el ecuador, hacia el sur.
+/// Da la vuelta al mundo con un número entero de columnas, así no hay costura en el antimeridiano.
+@derive(Copy) priv struct Grid {
+    /// Columnas en 360 grados.
+    around: i64
+    pitch: f64
+    /// Primera columna y fila visibles, y dónde empiezan en la pantalla.
+    i0: i64
+    j0: i64
+    x0: f64
+    y0: f64
+}
+
+priv fn grid(cam: Camera, wf: f32, hf: f32) -> Grid {
+    let ppd = cam.ppd.to_f64()
+    let around = (360.0 * ppd / PITCH.to_f64()).round().max(1.0)
+    let pitch = 360.0 * ppd / around
+    let east = wrap(cam.lon) + 180.0
+    // Una longitud disparatada no se puede normalizar con precisión.
+    let left = (if east >= 0.0 && east <= 360.0 { east.to_f64() } else { 0.0 }) * ppd - wf.to_f64() * 0.5
+    let top = -merc(cam.lat).to_f64() * ppd - hf.to_f64() * 0.5
+    let i = (left / pitch).floor()
+    let j = (top / pitch).floor()
+    Grid { around: around.to_i64(), pitch, i0: i.to_i64(), j0: j.to_i64(), x0: i * pitch - left, y0: j * pitch - top }
+}
+
+priv fn around(i: i64, n: i64) -> i64 { ((i % n) + n) % n }
+
+/// Enciende la casilla de cada isla pequeña, que por superficie podría no llegar a tener punto.
+priv fn isles(g: Grid, nx: u64, ny: u64, mut lit: Vec<bool>) {
+    let per_deg = g.around.to_f64() / 360.0
+    for k in 0..ISLE_COUNT {
+        let j = (-ISLES[k * 2 + 1].to_f64() * per_deg).floor().to_i64() - g.j0
+        if j < 0 || j >= ny.to_i64() { continue }
+        let i = around((ISLES[k * 2].to_f64() * per_deg).to_i64() - g.i0, g.around)
+        // De muy lejos el mundo se repite a lo ancho.
+        while i < nx.to_i64() {
+            lit[j.to_u64() * nx + i.to_u64()] = true
+            i += g.around
+        }
+    }
+}
+
+priv fn dots(cam: Camera, pw: u64, ph: u64, s: f32, glows: [Glow], mut px: [u8]) {
+    let wf = pw.to_f32() / s
+    let hf = ph.to_f32() / s
+    let g = grid(cam, wf, hf)
+    let nx = (wf.to_f64() / g.pitch).to_u64() + 2
+    let ny = (hf.to_f64() / g.pitch).to_u64() + 2
+    let lit: Vec<bool> = Vec.filled(nx * ny, false)
+    isles(g, nx, ny, mut lit)
+    // Muestras impares por lado, para que una caiga en el centro; de cerca basta esa.
+    let cells = 1440.0 / g.around.to_f64()
+    let n: u64 = if cells > 3.0 { 5 } else if cells > 1.0 { 3 } else { 1 }
+    let cols = Vec.with_capacity<u64>(nx * n)
+    for i in 0..nx {
+        let c = around(g.i0 + i.to_i64(), g.around).to_u64()
+        for k in 0..n { cols.push((2 * (c * n + k) + 1) * 720 / (g.around.to_u64() * n)) }
+    }
+    let deg = 360.0 / g.around.to_f64()
+    let rows = Vec.with_capacity<u64>(n)
+    for j in 0..ny {
+        let y = (g.y0 + (j.to_f64() + 0.5) * g.pitch).to_f32()
+        let line = (g.j0 + j.to_i64()).to_f64()
+        if unmerc((-(line + 0.5) * deg).to_f32()) < SOUTH { return }
+        if y <= 0.0 || y >= hf { continue }
+        let fade_y = edge(y, hf)
+        rows.clear()
+        for k in 0..n { rows.push(cell_row(unmerc((-(line + (k.to_f64() + 0.5) / n.to_f64()) * deg).to_f32()))) }
+        for i in 0..nx {
+            let x = (g.x0 + (i.to_f64() + 0.5) * g.pitch).to_f32()
+            if x <= 0.0 || x >= wf { continue }
+            if lit[j * nx + i] || land_near(cols[i * n..i * n + n], rows) {
+                let t: f32 = 0.0
+                for q in glows { t += falloff(q, x, y, q.radius.max(0.001)) }
+                t = t.max(0.0).min(1.0)
+                let ink = mix(mix(LAND_INK, VIOLET, (t * 1.5).min(1.0)), LILAC, (t * 2.0 - 1.0).max(0.0))
+                dot(x * s, y * s, DOT * s, ink, fade_y * edge(x, wf), pw, ph, mut px)
+            }
+        }
+    }
+}
+
+/// Disco con borde suavizado: solo toca los píxeles de su caja.
+priv fn dot(cx: f32, cy: f32, r: f32, ink: Rgb, alpha: f32, pw: u64, ph: u64, mut px: [u8]) {
+    let x0 = (cx - r - 0.5).floor().max(0.0).to_u64()
+    let y0 = (cy - r - 0.5).floor().max(0.0).to_u64()
+    let x1 = std.num.min((cx + r + 0.5).ceil().to_u64(), pw)
+    let y1 = std.num.min((cy + r + 0.5).ceil().to_u64(), ph)
+    for y in y0..y1 {
+        let dy = y.to_f32() + 0.5 - cy
+        for x in x0..x1 {
+            let dx = x.to_f32() + 0.5 - cx
+            let a = (r + 0.5 - (dx * dx + dy * dy).sqrt()).max(0.0).min(1.0) * alpha
+            if a > 0.0 {
+                let at = (y * pw + x) * 4
+                px[at] = blend(px[at], ink.r, a)
+                px[at + 1] = blend(px[at + 1], ink.g, a)
+                px[at + 2] = blend(px[at + 2], ink.b, a)
+            }
+        }
+    }
+}
+
+@inline
+priv fn blend(under: u8, ink: f32, a: f32) -> u8 {
+    let u = under.to_f32()
+    (u + (ink - u) * a + 0.5).to_u8()
+}

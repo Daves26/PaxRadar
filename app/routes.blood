@@ -1,0 +1,76 @@
+/// Geometría de las rutas del mapa. El dibujo y los clics usan las mismas curvas: se pulsa lo que se ve.
+namespace app
+
+pub const NO_LINE: u64 = 9999
+/// Distancia máxima, en puntos, entre el ratón y la ruta.
+const REACH: f32 = 9.0
+/// Topes de trazos por lienzo; lo que no se dibuja tampoco se puede pulsar.
+const MAX_COLD: u64 = 240
+const MAX_HOT: u64 = 60
+/// Flecha de los arcos como fracción del largo.
+const BEND: f32 = 0.15
+/// Cuerdas con las que se mide la distancia a un arco.
+const CHORDS: u64 = 24
+
+pub fn screen(s: Ui, size: ui.Size, p: geo.P) -> geo.P { geo.project(s.cam, size.w, size.h, p.x, p.y) }
+
+/// Una ruta en pantalla: una sola cuadrática, con extremos y punto de control.
+@derive(Copy) pub struct Arc { pub a: geo.P, pub k: geo.P, pub b: geo.P }
+
+pub fn trace(s: Ui, size: ui.Size, l: Line) -> Arc {
+    let a = screen(s, size, l.a)
+    let b = screen(s, size, l.b)
+    Arc { a, k: geo.arc(a, b, BEND), b }
+}
+
+/// Punto de la curva en `u`, de 0 a 1.
+pub fn Arc.at(c: Arc, u: f32) -> geo.P {
+    let w = 1.0 - u
+    geo.P { x: c.a.x * w * w + c.k.x * 2.0 * u * w + c.b.x * u * u, y: c.a.y * w * w + c.k.y * 2.0 * u * w + c.b.y * u * u }
+}
+
+/// Índice en `s.lines` de la ruta dibujada más cercana al ratón, o `NO_LINE`.
+pub fn line_at(s: Ui, size: ui.Size, x: f32, y: f32) -> u64 {
+    let best = REACH * REACH
+    let found = NO_LINE
+    let cold: u64 = 0
+    let hot: u64 = 0
+    for i in 0..s.lines.len() {
+        let l = s.lines[i]
+        if l.hot { hot += 1 } else { cold += 1 }
+        if hot > MAX_HOT && l.hot || cold > MAX_COLD && !l.hot { continue }
+        let d = arc_gap(trace(s, size, l), x, y)
+        if d < best { best = d; found = i }
+    }
+    found
+}
+
+/// Distancia al cuadrado de un punto al arco.
+priv fn arc_gap(c: Arc, x: f32, y: f32) -> f32 {
+    let best: f32 = 1.0e12
+    let prev = c.a
+    for i in 1..CHORDS + 1 {
+        let p = c.at(i.to_f32() / CHORDS.to_f32())
+        best = std.num.min(best, chord_gap(prev, p, x, y))
+        prev = p
+    }
+    best
+}
+
+priv fn chord_gap(a: geo.P, b: geo.P, x: f32, y: f32) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = dx * dx + dy * dy
+    let u = if len > 0.0 { std.num.clamp(((x - a.x) * dx + (y - a.y) * dy) / len, 0.0, 1.0) } else { 0.0 }
+    let ex = a.x + dx * u - x
+    let ey = a.y + dy * u - y
+    ex * ex + ey * ey
+}
+
+/// El tramo de una línea, con los códigos en orden alfabético: ida y regreso son la misma ruta.
+pub fn leg_of(s: Ui, line: u64) -> Option<Leg> {
+    if line >= s.lines.len() { return .None }
+    let l = s.lines[line]
+    if l.from >= s.stops.len() || l.to >= s.stops.len() { return .None }
+    .Some(leg_between(s.stops[l.from].code, s.stops[l.to].code))
+}

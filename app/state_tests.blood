@@ -1,0 +1,113 @@
+namespace app
+
+priv fn trip(uid: str, airline: str, holder: str, opens: i64, departs: i64, extra: u64, status: model.Status) -> model.Trip {
+    model.Trip {
+        uid: uid.clone(), airline: airline.clone(), holder: holder.clone(), extra, locator: "ABC123"
+        route: ["BGA", "BOG"], status, opens_co: opens, departs_co: departs, source: "Over", url: "", note: ""
+    }
+}
+
+priv fn sample() -> Book {
+    let now = model.civil_minutes(2027, 1, 10, 9, 30)
+    let b = Book { now_co: now }
+    b.trips.push(trip("a", "COPA", "PEÑA/JOSÉ", now - 60, now + 1000, 1, .Pending))
+    b.trips.push(trip("b", "AVIANCA", "LOPEZ/ANA", now + 600, now + 3480, 0, .Pending))
+    b.trips.push(trip("c", "COPA", "RUIZ/LUZ", now - 500, now + 900, 2, .Done))
+    b.trips.push(trip("d", "WINGO", "GIL/EVA", now - 900, now - 10, 0, .Pending))
+    b.trips.push(trip("e", "COPA", "MORA/LEO", now + 60000, now + 61000, 0, .Pending))
+    b.trips.push(trip("f", "LATAM", "SOTO/IAN", now - 5, now + 800, 0, .Review))
+    b
+}
+
+test "totales y pestañas" {
+    let b = sample()
+    b.refresh()
+    assert b.totals.all == 4 && b.totals.open == 1 && b.totals.open_pax == 2
+    assert b.totals.review == 1 && b.totals.done == 1 && b.totals.day == 1 && b.totals.next == 3
+    assert b.shown.len() == 3
+    // Nada elegido de entrada; el más urgente es el que ya está abierto.
+    assert b.sel is .None && most_urgent(b.trips, b.shown, b.now_co) == Option.Some(0)
+    assert b.airlines.len() == 3
+    assert b.totals.range_pax == 2 + 1 + 3 + 1 && b.totals.range_done_pax == 3
+    // Con "Todo", los contadores incluyen también el trayecto lejano.
+    b.range = .All
+    b.refresh()
+    assert b.totals.all == 5 && b.totals.next == 4 && b.shown.len() == 4
+    assert b.airlines[0].name == "COPA" && b.airlines[0].n == 2
+}
+
+test "la búsqueda ignora tildes y mira en todas las pestañas" {
+    let b = sample()
+    b.query = "pena"
+    b.refresh()
+    assert b.shown.len() == 1 && b.shown[0] == 0 && b.sel == Option.Some(0)
+    b.query = " RUIZ "
+    b.refresh()
+    assert b.shown.len() == 1 && b.shown[0] == 2
+    b.query = "nadie"
+    b.refresh()
+    assert b.shown.is_empty() && b.sel is .None
+}
+
+test "filtro por aerolínea y elección" {
+    let b = sample()
+    b.airline = "COPA"
+    b.range = .All
+    b.chosen = "e"
+    b.refresh()
+    assert b.shown.len() == 2 && b.sel == Option.Some(4)
+}
+
+test "textos" {
+    let t = model.civil_minutes(2026, 12, 30, 20, 40)
+    assert when_text(t) == "mié 30 dic · 20:40"
+    assert when_text(0) == "por confirmar"
+    assert span_text(12) == "12 min" && span_text(185) == "3 h 05 m" && span_text(6120) == "4 d 6 h"
+    assert person("PEREZ GOMEZ/ANA MARIA") == "Ana Maria Perez Gomez"
+    assert person("PEÑA/JOSÉ") == "José Peña"
+    assert person("/") == " " && person("") == ""
+}
+
+test "enlaces" {
+    assert calendar_of("https://calendar.google.com/calendar/ical/ana%40gmail.com/private-1/basic.ics") == "ana@gmail.com"
+    assert calendar_of("nada") == "" && calendar_of("x/ical/") == ""
+    assert event_url("abc", "ana@gmail.com") == "https://www.google.com/calendar/event?eid=YWJjIGFuYUBt"
+    assert event_url("", "") == "https://calendar.google.com/calendar/u/0/r"
+}
+
+test "buscar por nombre y apellido en cualquier orden" {
+    let b = sample()
+    b.query = "ana lopez"
+    b.refresh()
+    assert b.shown.len() == 1 && b.shown[0] == 1
+    b.query = "ana ruiz"
+    b.refresh()
+    assert b.shown.is_empty()
+}
+
+test "el filtro de aerolínea alcanza a todo y se puede quitar" {
+    let b = sample()
+    b.airline = "AVIANCA"
+    b.refresh()
+    assert b.totals.next == 1 && b.shown.len() == 1 && b.totals.range_pax == 1
+    b.range = .Day
+    b.now_co += 4000
+    b.refresh()
+    assert b.shown.is_empty()
+    let there = false
+    for a in b.airlines { if a.name == "AVIANCA" { there = true } }
+    assert there
+}
+
+test "solo se abren enlaces de aerolíneas" {
+    assert is_airline_url("https://www.copaair.com/es-gs/check-in") && is_airline_url("https://clicair.co")
+    assert !is_airline_url("https://copaair.com@evil.example/x") && !is_airline_url("https://copaair.com.evil.example/")
+    assert !is_airline_url("https://evilcopaair.com/") && !is_airline_url("http://www.copaair.com/") && !is_airline_url("")
+    assert https_or("https://evil.example/", "COPA") == "https://www.copaair.com"
+    assert https_or("https://evil.example/", "OTRA") == ""
+}
+
+test "fecha de la copia local" {
+    assert saved_at("X-SAVED:29999999\r\nBEGIN:VCALENDAR") == 29999999
+    assert saved_at("BEGIN:VCALENDAR") == 0
+}

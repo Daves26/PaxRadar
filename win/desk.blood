@@ -1,0 +1,75 @@
+/// Navegador, portapapeles y reloj.
+namespace win
+
+/// Abre en el navegador solo `https://`. El enlace sale de la descripción de un evento, texto
+/// que puede escribir otra persona: por eso ni espacios, ni comillas, ni nada fuera de ASCII.
+pub fn open_url(url: str) -> bool needs { Sys } {
+    if !is_open_url(url) { return false }
+    // SW_SHOWNORMAL; por encima de 32 es éxito.
+    Sys.shell_execute(0, wide("open"), wide(url), 0, 0, 1) > 32
+}
+
+priv fn is_open_url(url: str) -> bool {
+    let n = url.len()
+    if n <= 8 || n > 8192 || !url.starts_with("https://") { return false }
+    if !alnum(url.byte(8)) { return false }
+    for i in 8..n {
+        let c = url.byte(i)
+        if c <= 0x20 || c >= 0x7F || c == '"' || c == '\'' || c == '`' || c == '\\' || c == '<' || c == '>' { return false }
+    }
+    true
+}
+
+/// Copia texto Unicode. Otro programa puede tener abierto el portapapeles un instante: se
+/// reintenta hasta 100 ms.
+pub fn copy_text(text: str) -> bool needs { Sys } {
+    let units = wide(text)
+    // Un NUL intermedio cortaría el texto al pegar.
+    for i in 0..units.len() - 1 {
+        if units[i] == 0 { return false }
+    }
+    let bytes = units.len() * 2
+    // GMEM_MOVEABLE, como exige SetClipboardData.
+    let h = Sys.global_alloc(2, bytes)
+    if h == 0 { return false }
+    let p = Sys.global_lock(h)
+    if p == 0 {
+        let _ = Sys.global_free(h)
+        return false
+    }
+    Sys.copy_in_wide(p, units, bytes)
+    let _ = Sys.global_unlock(h)
+    if put_clipboard(h) { return true }
+    let _ = Sys.global_free(h)
+    false
+}
+
+/// Si acierta, el bloque pasa a ser de Windows y no se debe liberar.
+priv fn put_clipboard(h: u64) -> bool needs { Sys } {
+    let owner = Sys.active_window()
+    let tries: u64 = 0
+    while Sys.clip_open(owner) == 0 {
+        tries += 1
+        if tries > 10 { return false }
+        Sys.sleep(10)
+    }
+    // CF_UNICODETEXT.
+    let ok = Sys.clip_empty() != 0 && Sys.clip_set(13, h) != 0
+    let _ = Sys.clip_close()
+    ok
+}
+
+/// Minutos civiles de Colombia (UTC-5 todo el año) desde 1970-01-01.
+pub fn now_co() -> i64 needs { Sys } {
+    let ft: u64 = 0
+    Sys.system_time(mut ft)
+    co_minutes(ft)
+}
+
+priv fn co_minutes(filetime: u64) -> i64 {
+    let secs = (filetime / 10_000_000).to_i64() - 11_644_473_600 - 5 * 3600
+    if secs >= 0 { secs / 60 } else { (secs - 59) / 60 }
+}
+
+/// Milisegundos monótonos (`QueryPerformanceCounter`), para medir intervalos.
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }

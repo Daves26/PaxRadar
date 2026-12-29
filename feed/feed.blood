@@ -1,0 +1,1148 @@
+/// Lee el .ics de Google Calendar y saca los trayectos con check-in pendiente.
+/// Trabaja sobre bytes, no sobre `str`: un pliegue puede partir un carácter UTF-8 y así ningún
+/// corte puede fallar. El texto se valida una sola vez, al guardarlo.
+namespace feed
+
+/// Lo que la app necesita del calendario. `bad` cuenta los eventos de check-in que no se pudieron
+/// usar (sin fecha legible o cortados), para avisar en vez de perderlos en silencio.
+pub struct Feed {
+    pub trips: Vec<model.Trip> = []
+    pub last_sweep: str = ""
+    pub pending: str = ""
+    pub bad: u64 = 0
+}
+
+priv const MAX_LEGS: u64 = 16
+priv const MAX_CODES: u64 = 12
+priv const MAX_ASIDE: u64 = 16
+const MAX_PAX: u64 = 200
+priv const MAX_NOTE: u64 = 400
+priv const MAX_FIELD: u64 = 200
+priv const MAX_URL: u64 = 2000
+/// Un título real no llega a 200 bytes; el tope acota el costo de uno absurdo.
+priv const MAX_TITLE: u64 = 2000
+/// Desfase de Colombia respecto a UTC, en minutos.
+priv const CO: i64 = -300
+
+@derive(Copy) priv struct Span { a: u64 = 0, b: u64 = 0 }
+
+@derive(Copy, Eq) priv enum Prop { Other, Summary, Status, Start, Uid, Description }
+
+/// Un evento sin decodificar: solo posiciones en el archivo, para no reservar memoria.
+priv struct RawEvent {
+    summary: Span = Span {}
+    status: Span = Span {}
+    start: Span = Span {}
+    uid: Span = Span {}
+    description: Span = Span {}
+}
+
+/// Búferes que se reutilizan entre eventos.
+priv struct Scratch {
+    title: std.bytes.Bytes
+    desc: std.bytes.Bytes
+    tmp: std.bytes.Bytes
+}
+
+// ---------------------------------------------------------------- archivo
+
+/// Distingue un calendario de una página de error antes de reemplazar los datos buenos.
+pub fn looks_like_ics(bytes: [u8]) -> bool {
+    let i = skip_bom(bytes)
+    while i < bytes.len() && std.bytes.is_space(bytes[i]) { i += 1 }
+    has_at(bytes, i, "BEGIN:VCALENDAR")
+}
+
+/// Una sola pasada. Los eventos ajenos solo cuestan buscar sus saltos de línea.
+pub fn parse(ics: [u8]) -> Feed {
+    let feed = Feed {}
+    let s = Scratch {
+        title: std.bytes.Bytes.new(),
+        desc: std.bytes.Bytes.new(),
+        tmp: std.bytes.Bytes.new(),
+    }
+    let n = ics.len()
+    let ev = RawEvent {}
+    let inside = false
+    let depth: u64 = 0
+    let prop = Prop.Other
+    let from: u64 = 0
+    let prev_end: u64 = 0
+    let at = skip_bom(ics)
+    while at < n {
+        let nl = std.bytes.find_byte(ics, at, n, '\n')
+        let c = ics[at]
+        // Una línea plegada pertenece a la propiedad anterior: basta con no cerrarla.
+        if c != ' ' && c != '\t' {
+            if prop != Prop.Other {
+                set_span(mut ev, prop, Span { a: from, b: prev_end })
+                prop = Prop.Other
+            }
+            if c == 'B' {
+                if has_at(ics, at, "BEGIN:VEVENT") {
+                    if inside { count_lost(ics, ev, mut feed) }
+                    inside = true
+                    depth = 0
+                    ev = RawEvent {}
+                } else if inside && has_at(ics, at, "BEGIN:") {
+                    depth += 1
+                }
+            } else if c == 'E' {
+                if has_at(ics, at, "END:VEVENT") {
+                    if inside { finish(ics, ev, mut s, mut feed) }
+                    inside = false
+                } else if depth > 0 && has_at(ics, at, "END:") {
+                    depth -= 1
+                }
+            } else if inside && depth == 0 {
+                prop = prop_at(ics, at, c)
+                from = at
+            }
+        }
+        prev_end = nl
+        at = nl + 1
+    }
+    if inside {
+        if prop != Prop.Other { set_span(mut ev, prop, Span { a: from, b: n }) }
+        count_lost(ics, ev, mut feed)
+    }
+    feed.trips.sort_by { a, b => by_opening(a, b) }
+    feed
+}
+
+priv fn by_opening(a: model.Trip, b: model.Trip) -> Ordering {
+    if a.opens_co != b.opens_co { a.opens_co.cmp(b.opens_co) } else { std.bytes.cmp(a.uid, b.uid) }
+}
+
+priv fn skip_bom(d: [u8]) -> u64 {
+    if d.len() >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3 } else { 0 }
+}
+
+priv fn prop_at(d: [u8], at: u64, c: u8) -> Prop {
+    if c == 'S' {
+        if named(d, at, "SUMMARY") { return .Summary }
+        if named(d, at, "STATUS") { return .Status }
+    } else if c == 'D' {
+        if named(d, at, "DTSTART") { return .Start }
+        if named(d, at, "DESCRIPTION") { return .Description }
+    } else if c == 'U' {
+        if named(d, at, "UID") { return .Uid }
+    }
+    .Other
+}
+
+priv fn named(d: [u8], at: u64, name: [u8]) -> bool {
+    let e = at + name.len()
+    has_at(d, at, name) && e < d.len() && (d[e] == ':' || d[e] == ';')
+}
+
+priv fn set_span(mut ev: RawEvent, prop: Prop, s: Span) {
+    match prop {
+        .Summary => { ev.summary = s }
+        .Status => { ev.status = s }
+        .Start => { ev.start = s }
+        .Uid => { ev.uid = s }
+        .Description => { ev.description = s }
+        .Other => {}
+    }
+}
+
+priv fn count_lost(ics: [u8], ev: RawEvent, mut feed: Feed) {
+    if says_checkin(ics[ev.summary.a..ev.summary.b]) { feed.bad += 1 }
+}
+
+priv fn says_checkin(raw: [u8]) -> bool {
+    has_folded(raw, "Check-in") || has_folded(raw, "Check-In") || has_folded(raw, "check-in") || has_folded(raw, "CHECK-IN")
+}
+
+/// Solo se descarta lo que claramente no es un vuelo ("Check-in Hotel Mar Azul"): un nombre que no
+/// es de aerolínea, sin ruta, localizador ni pasajero. Ante la duda, el evento se muestra.
+priv fn is_flight(t: model.Trip) -> bool {
+    t.route.len() >= 2 || t.locator.len() > 0 || t.airline.len() == 0 || t.holder.len() > 0 || known_airline(t.airline)
+}
+
+priv fn known_airline(name: [u8]) -> bool {
+    for a in AIRLINES { if name.len() >= a.len() && has_at(name, 0, a) { return true } }
+    false
+}
+
+priv const AIRLINES: [str; 20] = [
+    "AVIANCA", "COPA", "LATAM", "WINGO", "CLIC", "SATENA", "JETSMART", "IBERIA", "AIR EUROPA", "AIR FRANCE",
+    "KLM", "AEROMEXICO", "ARAJET", "AMERICAN", "UNITED", "DELTA", "JETBLUE", "SPIRIT", "LUFTHANSA", "TURKISH",
+]
+
+priv fn finish(ics: [u8], ev: RawEvent, mut s: Scratch, mut feed: Feed) {
+    let summary = ics[ev.summary.a..ev.summary.b]
+    let is_trip = says_checkin(summary) && !has_folded(summary, "ltimo barrido")
+    if !is_trip && !has_folded(summary, "ltimo barrido") { return }
+
+    unfold(value_of(ics[ev.status.a..ev.status.b]), mut s.tmp)
+    if same_ci(s.tmp.view_of().trim_ascii(), "CANCELLED") { return }
+
+    unfold(value_of(ics[ev.description.a..ev.description.b]), mut s.tmp)
+    clean_html(s.tmp, mut s.desc)
+    if !is_trip {
+        read_marker(s.desc, mut feed)
+        return
+    }
+
+    unfold(value_of(ics[ev.start.a..ev.start.b]), mut s.tmp)
+    let opens = read_start(s.tmp.view_of().trim_ascii())
+    if opens == 0 {
+        feed.bad += 1
+        return
+    }
+    unfold(value_of(summary), mut s.title)
+    unfold(value_of(ics[ev.uid.a..ev.uid.b]), mut s.tmp)
+    let uid = s.tmp.view_of()
+    let t = model.Trip {
+        uid: text(uid[0..std.bytes.find_byte(uid, 0, uid.len(), '@')], MAX_FIELD),
+        airline: "",
+        holder: "",
+        locator: "",
+        opens_co: opens,
+        source: "",
+        url: "",
+        note: "",
+    }
+    read_title(s.title, mut t)
+    read_description(s.desc, mut t)
+    complete(mut t)
+    if is_flight(t) { feed.trips.push(move t) }
+}
+
+/// El título y la descripción se cubren entre sí: a veces alguien borra una de las dos rutas.
+priv fn complete(mut t: model.Trip) {
+    if t.route.len() < 2 && t.legs.len() > 0 {
+        let route: Vec<str> = [t.legs[0].from.clone()]
+        for l in t.legs { route.push(l.to.clone()) }
+        t.route = move route
+    }
+    if t.legs.len() == 0 && t.route.len() >= 2 {
+        let legs: Vec<model.Leg> = []
+        for i in 1..t.route.len() {
+            legs.push(model.Leg { flight: "", from: t.route[i - 1].clone(), to: t.route[i].clone() })
+        }
+        t.legs = move legs
+    }
+    if t.legs.len() > 0 { t.departs_co = t.legs[0].depart_co }
+    // Un vuelo anterior a su propia apertura es una errata: con esa fecha el viaje parecería volado y no se vería.
+    if t.departs_co != 0 && t.departs_co < t.opens_co {
+        t.departs_co = 0
+        t.note = "Revisa el evento: la fecha del vuelo es anterior a la apertura del check-in"
+    }
+}
+
+/// Conserva el barrido más reciente si hubiera varios eventos marcadores.
+priv fn read_marker(d: [u8], mut feed: Feed) {
+    let sweep = after_key(d, "ULTIMO_BARRIDO:")
+    if sweep.len() == 0 && feed.last_sweep.len() > 0 { return }
+    if std.bytes.cmp(sweep, feed.last_sweep) is .Less { return }
+    feed.last_sweep = text(sweep, MAX_FIELD)
+    feed.pending = text(after_key(d, "PENDIENTES:"), MAX_NOTE)
+}
+
+priv fn after_key(d: [u8], key: [u8]) -> [u8] from { d } {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = trim_line(d[at..end])
+        if line.starts_with(key) { return line[key.len()..].trim_ascii() }
+        at = end + 1
+    }
+    d[0..0]
+}
+
+/// DTSTART a minutos civiles de Colombia; 0 si no se entiende.
+priv fn read_start(v: [u8]) -> i64 {
+    if v.len() < 8 { return 0 }
+    let y = digits(v, 0, 4)
+    let m = digits(v, 4, 2)
+    let d = digits(v, 6, 2)
+    if !valid_date(y, m, d) { return 0 }
+    if v.len() < 13 || v[8] != 'T' { return model.civil_minutes(y, m, d, 0, 0) }
+    let hh = digits(v, 9, 2)
+    let mm = digits(v, 11, 2)
+    if hh < 0 || hh > 23 || mm < 0 || mm > 59 { return 0 }
+    let t = model.civil_minutes(y, m, d, hh, mm)
+    if v[v.len() - 1] == 'Z' { t + CO } else { t }
+}
+
+// ---------------------------------------------------------------- título
+
+priv fn read_title(whole: [u8], mut t: model.Trip) {
+    let d = whole[0..lesser(whole.len(), MAX_TITLE)]
+    let n = d.len()
+    let mark = find_word(d, "check-in")
+    if mark >= n { return }
+    t.status = first_status(d[0..mark])
+    let want_airline = true
+    let at = mark + 8
+    while at <= n {
+        let end = std.bytes.find(d, at, n, "·")
+        let seg = d[at..end].trim_ascii()
+        at = if end < n { end + 2 } else { n + 1 }
+        if want_airline {
+            // Tras "YA ABIERTO" la aerolínea va en el segmento siguiente.
+            if seg.len() > 0 && seg[0] == ':' { seg = seg[1..].trim_ascii() }
+            if starts_ci(seg, "YA ABIERTO") { seg = seg[10..].trim_ascii() }
+            if seg.len() == 0 { continue }
+            want_airline = false
+            let open = route_part(seg)
+            if open < seg.len() {
+                t.airline = airline_name(seg[0..open])
+                read_route(seg[open..], mut t)
+                continue
+            }
+            if std.bytes.find_byte(seg, 0, seg.len(), '/') == seg.len() {
+                t.airline = airline_name(seg)
+                continue
+            }
+        }
+        read_segment(seg, mut t)
+    }
+}
+
+/// En mayúsculas, para que "Avianca" y "AVIANCA" sean la misma.
+priv fn airline_name(d: [u8]) -> str {
+    let up = std.bytes.Bytes.new()
+    for c in d { up.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    text(up.view_of(), MAX_FIELD)
+}
+
+/// Reconoce cada segmento por su forma y no por su posición: a mano se borran o se cambian de sitio.
+priv fn read_segment(seg: [u8], mut t: model.Trip) {
+    let n = seg.len()
+    if n == 0 { return }
+    if seg.starts_with("✅") || seg.starts_with("⛔") || same_ci(seg, "hecho") || same_ci(seg, "revisar") {
+        if t.status is .Pending { t.status = first_status(seg) }
+        return
+    }
+    let open = route_part(seg)
+    if open < n {
+        let head = seg[0..open].trim_ascii()
+        read_route(seg[open..], mut t)
+        if head.len() == 0 { return }
+        let spaced = std.bytes.find_byte(head, 0, head.len(), ' ') < head.len()
+        let slashed = std.bytes.find_byte(head, 0, head.len(), '/') < head.len()
+        if t.holder.len() == 0 && (spaced || slashed) {
+            read_holder(head, mut t)
+        } else {
+            t.locator = text(last_token(head), MAX_FIELD)
+        }
+        return
+    }
+    if t.holder.len() == 0 {
+        if is_locator(seg) && has_digit(seg) {
+            t.locator = text(seg, MAX_FIELD)
+        } else {
+            read_holder(seg, mut t)
+        }
+        return
+    }
+    if source_starts(seg) {
+        t.source = source_of(seg)
+        return
+    }
+    let word = seg[0..token_end(seg, 0)]
+    if t.locator.len() == 0 && is_locator(word) { t.locator = text(word, MAX_FIELD) }
+}
+
+/// El prefijo de más a la izquierda es el último que se puso.
+priv fn first_status(d: [u8]) -> model.Status {
+    let n = d.len()
+    let done = lesser(std.bytes.find(d, 0, n, "✅"), find_word(d, "hecho"))
+    let review = lesser(std.bytes.find(d, 0, n, "⛔"), find_word(d, "revisar"))
+    if done >= n && review >= n { return .Pending }
+    if done < review { .Done } else { .Review }
+}
+
+priv fn read_holder(seg: [u8], mut t: model.Trip) {
+    if seg.rfind_byte('+') is .Some(p) {
+        let i = p + 1
+        while i < seg.len() && seg[i] == ' ' { i += 1 }
+        let e = i
+        while e < seg.len() && e - i < 3 && is_digit(seg[e]) { e += 1 }
+        if e > i {
+            t.extra = digits(seg, i, e - i).to_u64()
+            t.holder = text(seg[0..p], MAX_FIELD)
+            return
+        }
+    }
+    t.holder = text(seg, MAX_FIELD)
+}
+
+/// Dónde empieza "(Regreso MDE→BGA)" dentro de un segmento; el largo del segmento si no está.
+priv fn route_part(seg: [u8]) -> u64 {
+    let n = seg.len()
+    let at: u64 = 0
+    while at < n {
+        let open = std.bytes.find_byte(seg, at, n, '(')
+        if open >= n { break }
+        let close = std.bytes.find_byte(seg, open, n, ')')
+        let body = seg[open..close]
+        if find_word(body, "ida") < body.len() || find_word(body, "regreso") < body.len() || find_word(body, "vuelta") < body.len() || next_pair(body, 0) < body.len() {
+            return open
+        }
+        at = open + 1
+        if close >= n { break }
+    }
+    next_pair(seg, 0)
+}
+
+priv fn read_route(d: [u8], mut t: model.Trip) {
+    let n = d.len()
+    let out = find_word(d, "ida")
+    let back = lesser(find_word(d, "regreso"), find_word(d, "vuelta"))
+    if out < back { t.dir = .Ida } else if back < n { t.dir = .Regreso }
+    let i = next_pair(d, 0)
+    if i >= n { return }
+    let route: Vec<str> = [text(d[i..i + 3], 3)]
+    while route.len() < MAX_CODES {
+        let k = arrow_len(d, i + 3)
+        if k == 0 || !code_at(d, i + 3 + k) { break }
+        i += 3 + k
+        route.push(text(d[i..i + 3], 3))
+    }
+    t.route = move route
+}
+
+// ---------------------------------------------------------------- descripción
+
+@derive(Copy, Eq) priv enum Block { None, Flights, Pax }
+
+priv fn read_description(d: [u8], mut t: model.Trip) {
+    let none = d[0..0]
+    let note = none
+    let check = none
+    let origin = ""
+    let written = ""
+    let by_locator = ""
+    let block = Block.None
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = trim_line(d[at..end])
+        at = end + 1
+        let n = line.len()
+        if n == 0 {
+            block = .None
+            continue
+        }
+        if line[0] == '[' {
+            // Bitácora "[fecha] texto": manda la última entrada.
+            let close = std.bytes.find_byte(line, 0, n, ']')
+            let body = if close < n { line[close + 1..].trim_ascii() } else { none }
+            note = if body.len() > 0 { body } else { line[1..close].trim_ascii() }
+            block = .None
+            continue
+        }
+        let colon = std.bytes.find_byte(line, 0, n, ':')
+        let key = line[0..colon].trim_ascii()
+        let val = if colon < n { line[colon + 1..].trim_ascii() } else { none }
+        let was = block
+        block = .None
+        if colon < n && (same_ci(key, "vuelo") || same_ci(key, "vuelos")) {
+            read_legs(val, mut t)
+            block = .Flights
+        } else if colon < n && starts_ci(key, "pasajer") && key.len() <= 10 {
+            read_pax(val, mut t)
+            if val.len() == 0 { block = .Pax }
+        } else if colon < n && same_ci(key, "check-in") {
+            if val.starts_with("https://") && t.url.len() == 0 { t.url = text(val[0..url_end(val)], MAX_URL) }
+        } else if colon < n && same_ci(key, "falta") {
+            note = line
+        } else if colon < n && same_ci(key, "verificar") {
+            check = line
+        } else if colon < n && same_ci(key, "origen") {
+            origin = source_of(val)
+        } else if was == Block.Flights && next_pair(line, 0) < lesser(n, 12) {
+            read_legs(line, mut t)
+            block = .Flights
+        } else if was == Block.Pax && std.bytes.find_byte(line, 0, n, '/') < n {
+            read_pax(line, mut t)
+            block = .Pax
+        } else {
+            let loc = find_word(line, "localizador")
+            if loc < n {
+                if t.locator.len() == 0 { t.locator = locator_after(line, loc + 11) }
+                if loc == 0 {
+                    let open = std.bytes.find_byte(line, 0, n, '(')
+                    if by_locator.len() == 0 { by_locator = source_of(line[open..]) }
+                }
+            }
+            if written.len() == 0 && source_starts(line) { written = source_of(line) }
+        }
+    }
+    if t.source.len() == 0 {
+        t.source = if origin.len() > 0 {
+            move origin
+        } else if written.len() > 0 {
+            move written
+        } else {
+            move by_locator
+        }
+    }
+    t.note = text(if note.len() > 0 { note } else { check }, MAX_NOTE)
+}
+
+priv fn locator_after(d: [u8], from: u64) -> str {
+    let i = from
+    while i < d.len() && (d[i] == ':' || d[i] == ' ') { i += 1 }
+    let e = i
+    while e < d.len() && is_alnum(d[e]) { e += 1 }
+    if is_locator(d[i..e]) { text(d[i..e], MAX_FIELD) } else { "" }
+}
+
+/// Los nombres del GDS llevan coma ("PEREZ, ANA MR"), así que la coma solo separa
+/// cuando cada parte trae su propia barra.
+priv fn read_pax(d: [u8], mut t: model.Trip) {
+    let n = d.len()
+    let commas = std.bytes.find_byte(d, 0, n, ';') == n && every_part_slashed(d)
+    let at: u64 = 0
+    while at < n && t.pax.len() < MAX_PAX {
+        // Dentro de un paréntesis el ';' no separa. Las aclaraciones cortas ("niña") se conservan; las frases no.
+        let open = std.bytes.find_byte(d, at, n, '(')
+        let end = pax_end(d, at, commas)
+        let keep = end
+        if open < end {
+            let shut = std.bytes.find_byte(d, open, n, ')')
+            end = if shut < n { pax_end(d, shut, commas) } else { n }
+            keep = if shut < n && shut - open <= MAX_ASIDE { end } else { open }
+        }
+        let name = d[at..keep].trim_ascii()
+        if name.len() > 0 { t.pax.push(text(name, MAX_FIELD)) }
+        at = if end < n && d[end] == 0xC2 { end + 2 } else { end + 1 }
+    }
+}
+
+priv fn pax_end(d: [u8], at: u64, commas: bool) -> u64 {
+    let n = d.len()
+    let end = lesser(std.bytes.find_byte(d, at, n, ';'), std.bytes.find(d, at, n, "·"))
+    if commas { lesser(end, std.bytes.find_byte(d, at, n, ',')) } else { end }
+}
+
+priv fn every_part_slashed(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), ',')
+        if std.bytes.find_byte(d, at, end, '/') == end { return false }
+        at = end + 1
+    }
+    true
+}
+
+priv fn url_end(d: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < d.len() && d[i] > ' ' && d[i] != '<' && d[i] != '>' && d[i] != '"' { i += 1 }
+    // La puntuación de la frase no es parte del enlace.
+    while i > 0 && (d[i - 1] == '.' || d[i - 1] == ',' || d[i - 1] == ';' || d[i - 1] == ')') { i -= 1 }
+    i
+}
+
+/// "Over", "Price", "Avianca directo", "Wingo directo" o "": el primero que se nombre.
+priv fn source_of(d: [u8]) -> str {
+    let n = d.len()
+    let best = n
+    let name = ""
+    let over = find_word(d, "over")
+    if over < best {
+        best = over
+        name = "Over"
+    }
+    let price = find_word(d, "price")
+    if price < best {
+        best = price
+        name = "Price"
+    }
+    let avianca = find_word(d, "avianca")
+    if avianca < best {
+        best = avianca
+        name = "Avianca directo"
+    }
+    let wingo = find_word(d, "wingo")
+    if wingo < best { name = "Wingo directo" }
+    name
+}
+
+priv fn source_starts(d: [u8]) -> bool {
+    find_word(d, "over") == 0 && d.len() > 0 || find_word(d, "price") == 0 && d.len() > 0 || starts_ci(d, "avianca direct") || starts_ci(d, "wingo direct") || starts_ci(d, "emitido direct") || starts_ci(d, "reserva direct")
+}
+
+// ---------------------------------------------------------------- vuelos
+
+/// El separador " · " va tanto entre vuelos como entre la ruta y la fecha, así que lo único fiable
+/// es "XXX→YYY": antes va el número de vuelo y después, hasta la próxima ruta, la fecha y la hora.
+priv fn read_legs(d: [u8], mut t: model.Trip) {
+    let n = d.len()
+    let before: u64 = 0
+    let base = t.opens_co / 1440 - 1
+    let i = next_pair(d, 0)
+    while i < n && t.legs.len() < MAX_LEGS {
+        let first = i
+        let flight = flight_before(d[before..first])
+        // Una cadena A→B→C con una sola fecha: la fecha es la del primer tramo.
+        let codes: Vec<u64> = [i]
+        while codes.len() < MAX_CODES {
+            let k = arrow_len(d, i + 3)
+            if k == 0 || !code_at(d, i + 3 + k) { break }
+            i += 3 + k
+            codes.push(i)
+        }
+        let end = i + 3
+        let next = next_pair(d, end)
+        let when = read_when(d[end..next], d[first..first + 3], base)
+        if when.local != 0 { base = when.local / 1440 - 1 }
+        for k in 1..codes.len() {
+            let a = codes[k - 1]
+            let b = codes[k]
+            let leg = model.Leg {
+                flight: if k == 1 { flight.clone() } else { "" },
+                from: text(d[a..a + 3], 3),
+                to: text(d[b..b + 3], 3),
+                depart: if k == 1 { when.local } else { 0 },
+                depart_co: if k == 1 { when.co } else { 0 },
+            }
+            if !t.legs.contains(leg) { t.legs.push(move leg) }
+        }
+        before = end
+        i = next
+    }
+}
+
+/// "AV 9475" justo antes de la ruta; "" si no hay número (p. ej. "Copa BOG→CUN").
+priv fn flight_before(d: [u8]) -> str {
+    let e = d.len()
+    while e > 0 && !is_alnum(d[e - 1]) { e -= 1 }
+    let p = e
+    while p > 0 && e - p < 4 && is_digit(d[p - 1]) { p -= 1 }
+    while p < e {
+        let q = p
+        while q > 0 && d[q - 1] == ' ' { q -= 1 }
+        if q >= 2 && is_carrier(d[q - 2], d[q - 1]) && (q == 2 || !is_alnum(d[q - 3])) {
+            let s = text(d[q - 2..q], 2)
+            s.push(" ")
+            s.push(text(d[p..e], 4))
+            return s
+        }
+        p += 1
+    }
+    ""
+}
+
+priv fn is_carrier(a: u8, b: u8) -> bool {
+    (is_upper(a) && (is_upper(b) || is_digit(b))) || (is_digit(a) && is_upper(b))
+}
+
+@derive(Copy) priv struct When { local: i64 = 0, co: i64 = 0 }
+
+@derive(Copy) priv struct Found { a: u64, b: u64, value: i64 }
+
+/// `d` es lo que sigue a la ruta hasta el próximo vuelo; `base` el primer día aceptable si falta el año.
+priv fn read_when(d: [u8], origin: [u8], base: i64) -> When {
+    let day = find_date(d, base)
+    if day.a >= d.len() { return When {} }
+    let time = find_time(d, day.b)
+    let tail = d[day.b..]
+    let arrives = day.b + lesser(find_word(tail, "llega"), find_word(tail, "llegada"))
+    if time.a >= arrives { return When {} }
+    let local = day.value * 1440 + time.value
+    // Lo que venga después de "llega" habla de la llegada.
+    let rest = d[time.b..arrives]
+    let n = rest.len()
+    let open = std.bytes.find_byte(rest, 0, n, '(')
+    let label = rest[0..lesser(open, std.bytes.find_byte(rest, 0, n, ','))]
+    if find_word(label, "colombia") < label.len() {
+        // "13:25 hora Sevilla / 07:25 hora Colombia": la segunda hora es la de Colombia.
+        let co = find_time(label, 0)
+        if co.a < label.len() { return When { local, co: nearest(local, co.value) } }
+        return from_colombia(origin, local)
+    }
+    while open < n {
+        let close = std.bytes.find_byte(rest, open, n, ')')
+        let body = rest[open + 1..close]
+        if find_word(body, "colombia") < body.len() {
+            let co = find_time(body, 0)
+            if co.a < body.len() { return When { local, co: nearest(local, co.value) } }
+            if std.bytes.find_byte(body, 0, body.len(), '=') < body.len() { return When { local, co: local } }
+            return from_colombia(origin, local)
+        }
+        open = std.bytes.find_byte(rest, close, n, '(')
+    }
+    When { local, co: to_co(origin, local) }
+}
+
+/// La hora escrita ya era la de Colombia: se deduce la local del aeropuerto.
+priv fn from_colombia(origin: [u8], co: i64) -> When {
+    let z = zone(origin, co)
+    if z == UNKNOWN { return When { local: co, co } }
+    When { local: co - CO + zone(origin, co - CO + z), co }
+}
+
+/// Día de la hora colombiana: entre 14 h antes (Japón) y 10 h después de la local.
+priv fn nearest(local: i64, time: i64) -> i64 {
+    let co = local / 1440 * 1440 + time
+    let diff = co - local
+    if diff >= 600 { co - 1440 } else if diff < -840 { co + 1440 } else { co }
+}
+
+/// "28 dic", "28 dic 2026" o "28 de diciembre de 2026". `value` son días desde 1970.
+priv fn find_date(d: [u8], base: i64) -> Found {
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        if is_digit(d[i]) && (i == 0 || !is_alnum(d[i - 1]) && d[i - 1] != ':') {
+            let e = i + 1
+            if e < n && is_digit(d[e]) { e += 1 }
+            let j = skip_joint(d, e)
+            let m = month_at(d, j)
+            if j > e && m.value > 0 {
+                let day = digits(d, i, e - i)
+                let k = m.b
+                if k < n && d[k] == '.' { k += 1 }
+                let y = skip_joint(d, k)
+                if y + 4 <= n && (y + 4 == n || !is_alnum(d[y + 4]) && d[y + 4] != ':') && digits(d, y, 4) >= 0 {
+                    let year = digits(d, y, 4)
+                    if valid_date(year, m.value, day) {
+                        return Found { a: i, b: y + 4, value: model.days_from_civil(year, m.value, day) }
+                    }
+                } else {
+                    let days = nearest_year(base, m.value, day)
+                    if days > 0 { return Found { a: i, b: k, value: days } }
+                }
+            }
+            i = e
+        } else {
+            i += 1
+        }
+    }
+    Found { a: n, b: n, value: 0 }
+}
+
+/// Primer año en que esa fecha cae en `base` o después (diciembre a enero; el 29 feb salta años).
+priv fn nearest_year(base: i64, m: i64, d: i64) -> i64 {
+    if base < 366 { return 0 }
+    let y = model.civil_from_minutes(base * 1440).y
+    for k in 0..9 {
+        let year = y + k.to_i64()
+        if valid_date(year, m, d) {
+            let days = model.days_from_civil(year, m, d)
+            if days >= base { return days }
+        }
+    }
+    0
+}
+
+/// Espacios, guiones y "de"/"del" entre las partes de una fecha.
+priv fn skip_joint(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && (d[i] == ' ' || d[i] == '-') { i += 1 }
+    if has_at(d, i, "de ") { i += 3 } else if has_at(d, i, "del ") { i += 4 }
+    while i < d.len() && d[i] == ' ' { i += 1 }
+    i
+}
+
+/// "pm", "p.m." o "p. m."; "AM 508" es un vuelo de Aeroméxico, no la mañana.
+priv fn half_day(d: [u8], letter: u8) -> bool {
+    if d.len() < 2 || to_lower(d[0]) != letter { return false }
+    if d[1] == '.' { return true }
+    if to_lower(d[1]) != 'm' || d.len() > 2 && is_alnum(d[2]) { return false }
+    let k = skip_space(d, 2)
+    k >= d.len() || !is_digit(d[k])
+}
+
+priv fn skip_space(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && d[i] == ' ' { i += 1 }
+    i
+}
+
+priv fn month_name(m: u64) -> str {
+    match m {
+        0 => "enero"
+        1 => "febrero"
+        2 => "marzo"
+        3 => "abril"
+        4 => "mayo"
+        5 => "junio"
+        6 => "julio"
+        7 => "agosto"
+        8 => "septiembre"
+        9 => "octubre"
+        10 => "noviembre"
+        _ => "diciembre"
+    }
+}
+
+/// Acepta el nombre completo o cualquier abreviatura de tres letras o más; `value` 0 si no es un mes.
+priv fn month_at(d: [u8], at: u64) -> Found {
+    let e = at
+    while e < d.len() && e - at < 12 && is_letter(d[e]) { e += 1 }
+    let len = e - at
+    if len >= 3 {
+        for m in 0..12 {
+            let name = month_name(m)
+            if len <= name.len() && starts_ci(name, d[at..e]) { return Found { a: at, b: e, value: m.to_i64() + 1 } }
+        }
+    }
+    Found { a: at, b: at, value: 0 }
+}
+
+/// Primera hora HH:MM desde `from`; `value` en minutos y `a == d.len()` si no hay.
+priv fn find_time(d: [u8], from: u64) -> Found {
+    let n = d.len()
+    let i = lesser(from, n)
+    while i < n {
+        if is_digit(d[i]) && (i == 0 || !is_digit(d[i - 1]) && d[i - 1] != ':') {
+            let e = i + 1
+            if e < n && is_digit(d[e]) { e += 1 }
+            if e + 3 <= n && d[e] == ':' && (e + 3 == n || !is_digit(d[e + 3])) {
+                let hh = digits(d, i, e - i)
+                let mm = digits(d, e + 1, 2)
+                if hh < 24 && mm >= 0 && mm < 60 {
+                    let half = d[skip_space(d, e + 3)..]
+                    if hh < 12 && half_day(half, 'p') { hh += 12 }
+                    if hh == 12 && half_day(half, 'a') { hh = 0 }
+                    return Found { a: i, b: e + 3, value: hh * 60 + mm }
+                }
+            }
+            i = e
+        } else {
+            i += 1
+        }
+    }
+    Found { a: n, b: n, value: 0 }
+}
+
+/// Minutos respecto a UTC del aeropuerto a esa hora local; `UNKNOWN` si no está en las listas.
+/// Suponer una zona haría desaparecer un viaje horas antes de salir: mejor "por confirmar".
+priv fn zone(code: [u8], local: i64) -> i64 {
+    if listed(ZONE_CO, code) { return CO }
+    if listed(ZONE_CET, code) { return if europe_summer(local, 120) { 120 } else { 60 } }
+    if listed(ZONE_WET, code) { return if europe_summer(local, 60) { 60 } else { 0 } }
+    if listed(ZONE_EASTERN, code) { return if us_summer(local) { -240 } else { -300 } }
+    if listed("ORD DFW IAH MSY", code) { return if us_summer(local) { -300 } else { -360 } }
+    if listed("DEN", code) { return if us_summer(local) { -360 } else { -420 } }
+    if listed("LAX SFO LAS SEA YVR SAN TIJ", code) { return if us_summer(local) { -420 } else { -480 } }
+    if listed(ZONE_ATLANTIC, code) { return -240 }
+    if listed(ZONE_BRT, code) { return -180 }
+    if listed(ZONE_CST, code) { return -360 }
+    if listed("SCL", code) { return if chile_summer(local) { -180 } else { -240 } }
+    if listed("SJD", code) { return -420 }
+    if listed("ATH HEL", code) { return if europe_summer(local, 180) { 180 } else { 120 } }
+    if listed("CMN", code) { return 60 }
+    if listed("IST DOH", code) { return 180 }
+    if listed("DXB", code) { return 240 }
+    if listed("BKK", code) { return 420 }
+    if listed("SIN HKG PEK PVG", code) { return 480 }
+    if listed("NRT HND ICN", code) { return 540 }
+    UNKNOWN
+}
+
+/// Hora de Colombia de una hora local; 0 si no se conoce la zona del aeropuerto.
+priv fn to_co(origin: [u8], local: i64) -> i64 {
+    let z = zone(origin, local)
+    if z == UNKNOWN { 0 } else { local - z + CO }
+}
+
+priv const UNKNOWN: i64 = 9999
+
+/// Colombia, Panamá, Perú, Ecuador, Jamaica, Caimán y Quintana Roo: UTC-5 todo el año.
+priv const ZONE_CO: str = "BOG BGA MDE EOH CTG ADZ PVA BAQ CUC SMR CLO PEI AXM MZL NVA IBE VVC EYP MTR APO LET RCH VUP UIB PPN PSO TCO AUC EJA GPI FLA LQM BSC PCR MVP SVI CZU PUU NQU RVE PDA SJE TME LMC VGZ TLU BUN PTX IPI OCV PTY PAC LIM CUZ AQP UIO GYE CUN CZM TQO MBJ KIN GCM"
+priv const ZONE_CET: str = "MAD BCN SVQ AGP ALC BIO VLC PMI IBZ SCQ AMS CDG ORY NCE FLR FCO MXP LIN NAP VCE MUC FRA BER GVA ZRH BRU VIE PRG BUD CPH ARN OSL"
+priv const ZONE_WET: str = "LIS OPO LHR LGW STN DUB LPA TFN TFS"
+/// También Cuba y Bahamas, que cambian la hora los mismos días.
+priv const ZONE_EASTERN: str = "MIA MCO FLL TPA ATL CLT JFK EWR LGA BOS PHL IAD DCA DTW YYZ YUL HAV VRA NAS"
+priv const ZONE_ATLANTIC: str = "PUJ SDQ STI SJU CCS VLN MAR PMV AUA CUR BON SXM BGI POS LPB VVI MAO"
+priv const ZONE_BRT: str = "EZE AEP COR MDZ BRC IGR USH GIG SDU GRU CGH BSB SSA REC FOR FLN IGU MVD ASU PUQ"
+/// México central y Centroamérica no cambian la hora.
+priv const ZONE_CST: str = "MEX NLU TLC GDL MTY MID PVR SJO LIR SAL GUA TGU XPL SAP MGA BZE GPS"
+
+priv fn listed(codes: [u8], code: [u8]) -> bool { std.bytes.find(codes, 0, codes.len(), code) < codes.len() }
+
+/// Del último domingo de marzo al último de octubre; `starts` es la hora local del salto de marzo.
+priv fn europe_summer(local: i64, starts: i64) -> bool {
+    let y = model.civil_from_minutes(local).y
+    let a = sunday_from(y, 3, 25) * 1440 + starts
+    let b = sunday_from(y, 10, 25) * 1440 + starts + 60
+    local >= a && local < b
+}
+
+/// Del segundo domingo de marzo al primero de noviembre, a las 02:00.
+priv fn us_summer(local: i64) -> bool {
+    let y = model.civil_from_minutes(local).y
+    local >= sunday_from(y, 3, 8) * 1440 + 120 && local < sunday_from(y, 11, 1) * 1440 + 120
+}
+
+priv fn chile_summer(local: i64) -> bool {
+    let y = model.civil_from_minutes(local).y
+    local < sunday_from(y, 4, 2) * 1440 || local >= sunday_from(y, 9, 2) * 1440
+}
+
+/// Primer domingo desde esa fecha, incluida.
+priv fn sunday_from(y: i64, m: i64, d: i64) -> i64 {
+    let day = model.days_from_civil(y, m, d)
+    day + (7 - (day + 4) % 7) % 7
+}
+
+priv fn valid_date(y: i64, m: i64, d: i64) -> bool {
+    if y < 1971 || y > 9000 || m < 1 || m > 12 || d < 1 { return false }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    let last = if m == 2 {
+        if leap { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+    d <= last
+}
+
+// ---------------------------------------------------------------- rutas
+
+/// Posición del próximo "XXX→YYY" desde `from`, o el largo de `d`.
+priv fn next_pair(d: [u8], from: u64) -> u64 {
+    let n = d.len()
+    let i = lesser(from, n)
+    while i < n {
+        if is_upper(d[i]) && code_at(d, i) {
+            let k = arrow_len(d, i + 3)
+            if k > 0 && code_at(d, i + 3 + k) { return i }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn code_at(d: [u8], i: u64) -> bool {
+    let n = d.len()
+    if i + 3 > n { return false }
+    is_upper(d[i]) && is_upper(d[i + 1]) && is_upper(d[i + 2]) && (i == 0 || !is_alnum(d[i - 1])) && (i + 3 == n || !is_alnum(d[i + 3]))
+}
+
+/// Largo de la flecha con sus espacios, o 0. "->" aparece al editar desde un teclado normal.
+priv fn arrow_len(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && i - at < 4 && d[i] == ' ' { i += 1 }
+    if has_at(d, i, "→") { i += 3 } else if has_at(d, i, "->") { i += 2 } else { return 0 }
+    while i < d.len() && d[i] == ' ' { i += 1 }
+    i - at
+}
+
+// ---------------------------------------------------------------- texto ICS y HTML
+
+/// Lo que va tras los parámetros. Un parámetro entre comillas puede llevar ':'.
+priv fn value_of(raw: [u8]) -> [u8] from { raw } {
+    let quoted = false
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '"' { quoted = !quoted }
+        if c == ':' && !quoted { return raw[i + 1..] }
+    }
+    raw[0..0]
+}
+
+/// Busca `needle` aunque un pliegue lo parta. No reserva memoria: corre en todos los eventos.
+priv fn has_folded(raw: [u8], needle: [u8]) -> bool {
+    let n = raw.len()
+    if n == 0 { return false }
+    if std.bytes.find(raw, 0, n, needle) < n { return true }
+    if std.bytes.find_byte(raw, 0, n, '\n') == n { return false }
+    for i in 0..n {
+        if raw[i] == needle[0] {
+            let j = i
+            let k: u64 = 0
+            while j < n && k < needle.len() {
+                if raw[j] == needle[k] {
+                    j += 1
+                    k += 1
+                } else if raw[j] == '\r' {
+                    j += 1
+                } else if raw[j] == '\n' && j + 1 < n {
+                    j += 2
+                } else {
+                    break
+                }
+            }
+            if k == needle.len() { return true }
+        }
+    }
+    false
+}
+
+/// Quita pliegues y escapes en una pasada, porque un pliegue puede caer entre '\' y 'n'.
+priv fn unfold(raw: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let n = raw.len()
+    let escaped = false
+    let i: u64 = 0
+    while i < n {
+        let c = raw[i]
+        i += 1
+        if c == '\n' {
+            if i < n && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+        } else if c == '\r' {
+            // Parte del fin de línea.
+        } else if escaped {
+            escaped = false
+            put(mut out, if c == 'n' || c == 'N' { '\n' } else { c })
+        } else if c == '\\' {
+            escaped = true
+        } else {
+            put(mut out, c)
+        }
+    }
+}
+
+/// Deja fuera los controles y convierte el espacio duro en espacio normal.
+priv fn put(mut out: std.bytes.Bytes, c: u8) {
+    let n = out.len()
+    if c == 0xA0 && n > 0 && out.byte(n - 1) == 0xC2 {
+        out.truncate(n - 1)
+        out.push_byte(' ')
+    } else if c == '\t' {
+        out.push_byte(' ')
+    } else if (c >= ' ' && c != 127) || c == '\n' {
+        out.push_byte(c)
+    }
+}
+
+/// Google guarda HTML cuando alguien edita la descripción a mano.
+priv fn clean_html(d: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        let c = d[i]
+        if c == '<' && i + 1 < n && (is_letter(d[i + 1]) || d[i + 1] == '/') {
+            // Una etiqueta sin cerrar es texto; el tope evita releer todo por cada '<'.
+            let stop = lesser(n, i + 4000)
+            let close = std.bytes.find_byte(d, i, stop, '>')
+            if close < stop {
+                if breaks_line(d[i + 1..close]) { out.push_byte('\n') }
+                i = close + 1
+                continue
+            }
+        } else if c == '&' {
+            let k = entity(d, i)
+            if k.b > 0 {
+                out.push_byte(k.value.to_u8())
+                i += k.b
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+/// Además de <br>, los bloques separan renglones; si no, dos datos quedarían pegados.
+priv fn breaks_line(tag: [u8]) -> bool {
+    let a: u64 = if tag.len() > 0 && tag[0] == '/' { 1 } else { 0 }
+    let e = a
+    while e < tag.len() && is_alnum(tag[e]) { e += 1 }
+    let name = tag[a..e]
+    same_ci(name, "br") || same_ci(name, "p") || same_ci(name, "div") || same_ci(name, "li") || same_ci(name, "ul") || same_ci(name, "ol")
+}
+
+/// `b` es el largo de la entidad (0 si no se conoce) y `value` el carácter.
+priv fn entity(d: [u8], i: u64) -> Found {
+    if has_at(d, i, "&amp;") { return Found { a: i, b: 5, value: 38 } }
+    if has_at(d, i, "&nbsp;") { return Found { a: i, b: 6, value: 32 } }
+    if has_at(d, i, "&lt;") { return Found { a: i, b: 4, value: 60 } }
+    if has_at(d, i, "&gt;") { return Found { a: i, b: 4, value: 62 } }
+    if has_at(d, i, "&quot;") { return Found { a: i, b: 6, value: 34 } }
+    if has_at(d, i, "&#39;") { return Found { a: i, b: 5, value: 39 } }
+    Found { a: i, b: 0, value: 0 }
+}
+
+/// Copia recortada a `max` bytes sin partir un carácter; lo que no sea UTF-8 sale como U+FFFD.
+priv fn text(d: [u8], max: u64) -> str {
+    let s = d.trim_ascii()
+    let e = s.len()
+    if e > max {
+        e = max
+        while e > 0 && s[e] >= 0x80 && s[e] < 0xC0 { e -= 1 }
+    }
+    std.text.from_utf8_lossy(s[0..e].trim_ascii())
+}
+
+/// Renglón sin espacios ni viñeta.
+priv fn trim_line(d: [u8]) -> [u8] from { d } {
+    let s = d.trim_ascii()
+    if s.starts_with("- ") || s.starts_with("* ") { return s[2..].trim_ascii() }
+    if s.starts_with("• ") { return s[4..].trim_ascii() }
+    s
+}
+
+// ---------------------------------------------------------------- bytes
+
+priv fn has_at(d: [u8], at: u64, needle: [u8]) -> bool {
+    if at > d.len() || d.len() - at < needle.len() { return false }
+    for k in 0..needle.len() {
+        if d[at + k] != needle[k] { return false }
+    }
+    true
+}
+
+priv fn starts_ci(d: [u8], lower_or_upper: [u8]) -> bool {
+    if d.len() < lower_or_upper.len() { return false }
+    for k in 0..lower_or_upper.len() {
+        if to_lower(d[k]) != to_lower(lower_or_upper[k]) { return false }
+    }
+    true
+}
+
+priv fn same_ci(d: [u8], word: [u8]) -> bool { d.len() == word.len() && starts_ci(d, word) }
+
+/// Palabra completa sin distinguir mayúsculas; devuelve el largo de `d` si no está.
+priv fn find_word(d: [u8], word: [u8]) -> u64 {
+    let n = d.len()
+    let w = word.len()
+    let i: u64 = 0
+    while i + w <= n {
+        if (i == 0 || !is_alnum(d[i - 1])) && (i + w == n || !is_alnum(d[i + w])) && starts_ci(d[i..], word) { return i }
+        i += 1
+    }
+    n
+}
+
+/// Localizador: 5 a 14 letras mayúsculas o cifras.
+priv fn is_locator(d: [u8]) -> bool {
+    if d.len() < 5 || d.len() > 14 { return false }
+    for c in d {
+        if !is_upper(c) && !is_digit(c) { return false }
+    }
+    true
+}
+
+priv fn has_digit(d: [u8]) -> bool {
+    for c in d {
+        if is_digit(c) { return true }
+    }
+    false
+}
+
+priv fn token_end(d: [u8], from: u64) -> u64 { std.bytes.find_byte(d, from, d.len(), ' ') }
+
+priv fn last_token(d: [u8]) -> [u8] from { d } {
+    if d.rfind_byte(' ') is .Some(i) { d[i + 1..] } else { d }
+}
+
+/// Número de `len` cifras, o -1 si alguna no lo es o se sale.
+priv fn digits(d: [u8], at: u64, len: u64) -> i64 {
+    if at + len > d.len() { return -1 }
+    let v: i64 = 0
+    for k in at..at + len {
+        if !is_digit(d[k]) { return -1 }
+        v = v * 10 + (d[k] - '0').to_i64()
+    }
+    v
+}
+
+priv fn lesser(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_letter(c: u8) -> bool { is_upper(c) || (c >= 'a' && c <= 'z') }
+priv fn is_alnum(c: u8) -> bool { is_letter(c) || is_digit(c) }
+priv fn to_lower(c: u8) -> u8 { if is_upper(c) { c + 32 } else { c } }

@@ -1,0 +1,171 @@
+/// Mapa de puntos, aeropuertos y geometría de rutas. Todo es puro: sin servicios ni archivos.
+/// Longitudes y latitudes en grados; la pantalla, en puntos lógicos con `y` hacia abajo.
+namespace geo
+
+/// Texto fijo del binario. Es un índice y no un `view str` porque el compilador ata las vistas
+/// devueltas dentro de un `Option` al argumento de `find`, y así un `Airport` se puede guardar.
+@derive(Copy, Eq) pub struct Name { priv id: u16 }
+
+/// El texto, listo para dibujar: vive en .rodata, no reserva ni copia.
+pub fn Name.text(n: Name) -> view str { name_text(n.id) }
+
+@derive(Copy, Eq) pub struct Airport { pub lat: f32, pub lon: f32, pub city: Name, pub country: Name }
+
+/// Centro de la vista y puntos por grado de longitud (Web Mercator).
+@derive(Copy, Eq) pub struct Camera { pub lon: f32, pub lat: f32, pub ppd: f32 }
+
+@derive(Copy, Eq) pub struct P { pub x: f32, pub y: f32 }
+
+/// Límite de Web Mercator: más allá la proyección se va a infinito.
+priv const MAX_LAT: f32 = 85.051_13
+priv const MIN_PPD: f32 = 1.0
+priv const MAX_PPD: f32 = 48.0
+/// Tope de `fit`: con uno o dos puntos cercanos conviene ver la región, no una mancha de costa.
+priv const FIT_PPD: f32 = 24.0
+/// Vista sin puntos: Colombia y el Caribe.
+priv const HOME: Camera = Camera { lon: -74.0, lat: 8.0, ppd: 9.0 }
+priv const DEG: f32 = 57.295_78
+
+/// Aeropuerto por código IATA, sin distinguir mayúsculas.
+pub fn find(iata: str) -> Option<Airport> {
+    if iata.len() != 3 { return .None }
+    let key = upper(iata.byte(0)) << 16 | upper(iata.byte(1)) << 8 | upper(iata.byte(2))
+    let lo: u64 = 0
+    let hi: u64 = AIRPORTS
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let code = code_at(mid)
+        if code == key { return .Some(airport_at(mid)) }
+        if code < key { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn upper(b: u8) -> u32 {
+    if b >= 'a' && b <= 'z' { b.to_u32() - 32 } else { b.to_u32() }
+}
+
+priv fn code_at(i: u64) -> u32 {
+    CODES[i * 3].to_u32() << 16 | CODES[i * 3 + 1].to_u32() << 8 | CODES[i * 3 + 2].to_u32()
+}
+
+priv fn airport_at(i: u64) -> Airport {
+    Airport {
+        lat: PLACES[i * 2]
+        lon: PLACES[i * 2 + 1]
+        city: Name { id: LABELS[i * 2] }
+        country: Name { id: LABELS[i * 2 + 1] }
+    }
+}
+
+priv fn finite(x: f32, or: f32) -> f32 { if x.is_finite() { x } else { or } }
+
+/// Latitud a "grados de Mercator", para que una sola escala sirva en ambos ejes.
+priv fn merc(lat: f32) -> f32 {
+    let r = finite(lat, 0.0).clamp(-MAX_LAT, MAX_LAT) / DEG
+    (r / 2.0 + std.f32.HALF_PI / 2.0).tan().ln() * DEG
+}
+
+priv fn unmerc(y: f32) -> f32 { (y / DEG).clamp(-20.0, 20.0).sinh().atan() * DEG }
+
+/// Longitud equivalente en [-180, 180).
+priv fn wrap(lon: f32) -> f32 { lon - 360.0 * ((lon + 180.0) / 360.0).floor() }
+
+/// Una cámara imposible (NaN, escala cero) no debe romper el dibujo.
+priv fn sane(cam: Camera) -> Camera {
+    Camera {
+        lon: finite(cam.lon, 0.0)
+        lat: finite(cam.lat, 0.0).clamp(-MAX_LAT, MAX_LAT)
+        ppd: finite(cam.ppd, MIN_PPD).clamp(0.01, 10_000.0)
+    }
+}
+
+/// Usa la copia del mundo más cercana al centro: un vuelo a Asia sale por el Pacífico
+/// cuando `fit` centra la vista allí.
+pub fn project(cam: Camera, w: f32, h: f32, lon: f32, lat: f32) -> P {
+    let c = sane(cam)
+    P {
+        x: w / 2.0 + wrap(finite(lon, 0.0) - c.lon) * c.ppd
+        y: h / 2.0 - (merc(lat) - merc(c.lat)) * c.ppd
+    }
+}
+
+/// `x` es la longitud sin normalizar (puede pasar de 180 si la vista cruza el antimeridiano).
+pub fn unproject(cam: Camera, w: f32, h: f32, x: f32, y: f32) -> P {
+    let c = sane(cam)
+    P {
+        x: c.lon + (x - w / 2.0) / c.ppd
+        y: unmerc(merc(c.lat) - (y - h / 2.0) / c.ppd)
+    }
+}
+
+/// Cámara que muestra todos los puntos (lon/lat) con `pad` puntos de margen.
+/// Entre rodear por el Atlántico o por el Pacífico elige el encuadre más estrecho.
+pub fn fit(pts: [P], w: f32, h: f32, pad: f32) -> Camera {
+    let west = std.f32.INFINITY
+    let east = std.f32.NEG_INFINITY
+    // Los mismos extremos con las longitudes en [0, 360).
+    let west2 = std.f32.INFINITY
+    let east2 = std.f32.NEG_INFINITY
+    let south = std.f32.INFINITY
+    let north = std.f32.NEG_INFINITY
+    for p in pts {
+        if p.x.is_finite() && p.y.is_finite() {
+            let a = wrap(p.x)
+            let b = if a < 0.0 { a + 360.0 } else { a }
+            let y = merc(p.y)
+            west = west.min(a)
+            east = east.max(a)
+            west2 = west2.min(b)
+            east2 = east2.max(b)
+            south = south.min(y)
+            north = north.max(y)
+        }
+    }
+    if west > east { return HOME }
+    if east2 - west2 < east - west {
+        west = west2
+        east = east2
+    }
+    let margin = finite(pad, 0.0).max(0.0) * 2.0
+    let wide = (finite(w, 0.0) - margin).max(1.0) / (east - west).max(0.001)
+    let tall = (finite(h, 0.0) - margin).max(1.0) / (north - south).max(0.001)
+    Camera {
+        lon: wrap((west + east) / 2.0)
+        lat: unmerc((south + north) / 2.0)
+        ppd: wide.min(tall).clamp(MIN_PPD, FIT_PPD)
+    }
+}
+
+/// Acerca o aleja dejando quieto el punto bajo el cursor. No aleja más allá de un mundo por ancho.
+pub fn zoom_at(cam: Camera, w: f32, h: f32, x: f32, y: f32, factor: f32) -> Camera {
+    let c = sane(cam)
+    let floor = (finite(w, 0.0) / 360.0).clamp(MIN_PPD, MAX_PPD).min(c.ppd)
+    let ppd = (c.ppd * finite(factor, 1.0).clamp(0.01, 100.0)).clamp(floor, MAX_PPD.max(c.ppd))
+    let k = 1.0 / c.ppd - 1.0 / ppd
+    Camera {
+        lon: wrap(c.lon + finite(x - w / 2.0, 0.0) * k)
+        lat: unmerc(merc(c.lat) - finite(y - h / 2.0, 0.0) * k).clamp(-MAX_LAT, MAX_LAT)
+        ppd
+    }
+}
+
+/// Arrastre del ratón: el mapa sigue al cursor.
+pub fn pan(cam: Camera, w: f32, h: f32, dx: f32, dy: f32) -> Camera {
+    let c = sane(cam)
+    Camera {
+        lon: wrap(c.lon - finite(dx, 0.0) / c.ppd)
+        lat: unmerc(merc(c.lat) + finite(dy, 0.0) / c.ppd).clamp(-MAX_LAT, MAX_LAT)
+        ppd: c.ppd
+    }
+}
+
+/// Punto de control del arco liso entre `a` y `b`. `bend` es la flecha del arco como fracción del
+/// largo, siempre hacia el norte. La curva es una sola cuadrática: no tiene esquinas a ningún zoom.
+pub fn arc(a: P, b: P, bend: f32) -> P {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let side: f32 = if dx < 0.0 { -1.0 } else { 1.0 }
+    let k = bend.abs() * 2.0 * side
+    P { x: (a.x + b.x) * 0.5 + dy * k, y: (a.y + b.y) * 0.5 - dx * k }
+}

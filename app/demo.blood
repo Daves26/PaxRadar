@@ -1,0 +1,34 @@
+/// Datos ficticios para capturas y pruebas (`--demo`). Ningún nombre ni localizador es real.
+namespace app
+
+priv fn leg(flight: str, from: str, to: str, at: i64, diff: i64) -> model.Leg {
+    model.Leg { flight: flight.clone(), from: from.clone(), to: to.clone(), depart: at + diff, depart_co: at }
+}
+
+priv fn demo_trip(now: i64, n: u64, airline: str, holder: str, loc: str, opens_in: i64, window: i64, route: Vec<str>, pax: Vec<str>, status: model.Status) -> model.Trip {
+    let dep = now + opens_in + window
+    let legs: Vec<model.Leg> = []
+    for i in 1..route.len() {
+        legs.push(leg("XX ${100 + n * 7 + i}", route[i - 1], route[i], dep + (i.to_i64() - 1) * 190, if route[i - 1] == "PUJ" { 60 } else { 0 }))
+    }
+    model.Trip {
+        uid: "demo$n", airline: airline.clone(), holder: holder.clone(), extra: pax.len() - 1, locator: loc.clone()
+        dir: if route[0] == "BGA" || route[0] == "BOG" { model.Dir.Ida } else { model.Dir.Regreso }
+        route: route.clone(), legs, pax: pax.clone(), status, opens_co: now + opens_in, departs_co: dep
+        source: "Over", url: "https://example.com/", note: if status is .Review { "Falta: confirmar el documento de un pasajero" } else { "" }
+    }
+}
+
+pub fn demo_trips(now: i64) -> Vec<model.Trip> {
+    [
+        demo_trip(now, 4, "COPA", "EJEMPLO VERA/JULIAN", "DEMO04", -400, 1440, ["PUJ", "PTY", "BGA"], ["EJEMPLO VERA/JULIAN", "EJEMPLO VERA/ALMA", "EJEMPLO VERA/HUGO", "EJEMPLO VERA/OLGA"], .Done),
+        demo_trip(now, 1, "AVIANCA", "DEMO RIOS/CLARA", "DEMO01", -180, 2880, ["MAD", "BOG", "BGA"], ["DEMO RIOS/CLARA", "DEMO RIOS/LUCAS", "DEMO SOTO/IRENE"], .Pending),
+        demo_trip(now, 5, "AVIANCA", "DEMO CANO/ISABEL", "DEMO05", -90, 2880, ["BGA", "BOG", "CUN"], ["DEMO CANO/ISABEL"], .Review),
+        demo_trip(now, 2, "COPA", "PRUEBA LEON/MARIO", "DEMO02", 725, 1440, ["BGA", "PTY", "PUJ"], ["PRUEBA LEON/MARIO", "PRUEBA LEON/SARA", "PRUEBA GIL/NICO", "PRUEBA GIL/EVA", "PRUEBA MORA/LEO"], .Pending),
+        demo_trip(now, 3, "WINGO", "FICTICIA PAZ/ELENA", "DEMO03", 2950, 4320, ["CTG", "BGA"], ["FICTICIA PAZ/ELENA", "FICTICIO PAZ/TEO"], .Pending),
+        demo_trip(now, 6, "LATAM", "PRUEBA DIAZ/GAEL", "DEMO06", 8200, 2880, ["BGA", "BOG", "ADZ"], ["PRUEBA DIAZ/GAEL", "PRUEBA DIAZ/NOA", "PRUEBA DIAZ/IVAN"], .Pending),
+        demo_trip(now, 7, "AIR EUROPA", "FICTICIA LUNA/ROSA", "DEMO07", 13000, 2880, ["MAD", "BOG"], ["FICTICIA LUNA/ROSA"], .Pending),
+        demo_trip(now, 8, "COPA", "EJEMPLO ROJAS/ANTONIA", "DEMO08", 19800, 1440, ["BOG", "PTY", "CUN"], ["EJEMPLO ROJAS/ANTONIA", "EJEMPLO ROJAS/PABLO", "EJEMPLO ROJAS/LIA", "EJEMPLO NIETO/BRUNO", "EJEMPLO NIETO/SOL", "EJEMPLO NIETO/MAX", "EJEMPLO NIETO/ZOE", "EJEMPLO NIETO/RAUL"], .Pending),
+        demo_trip(now, 9, "AVIANCA", "DEMO VEGA/TOMAS", "DEMO09", 27000, 2880, ["GIG", "BOG", "BGA"], ["DEMO VEGA/TOMAS", "DEMO VEGA/AINA"], .Pending),
+    ]
+}

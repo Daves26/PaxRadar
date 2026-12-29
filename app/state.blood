@@ -1,0 +1,349 @@
+/// Estado y lógica pura de la app: filtros, agregados y textos. Sin ventana ni red.
+namespace app
+
+@derive(Copy, Eq, Show) pub enum Tab { Next, Open, Review, Done, All }
+@derive(Copy, Eq, Show) pub enum Range { Day, Week, Month, All }
+
+pub const TIMELINE_DAYS: u64 = 28
+
+/// Un día del gráfico de aperturas.
+@derive(Copy, Eq, Show) pub struct DayBar { pub trips: u64 = 0, pub pax: u64 = 0, pub done: u64 = 0 }
+
+@derive(Eq, Show) pub struct AirlineCount { pub name: str, pub n: u64 }
+
+@derive(Copy, Eq, Show) pub struct Totals {
+    pub next: u64 = 0
+    pub open: u64 = 0
+    pub open_pax: u64 = 0
+    pub review: u64 = 0
+    pub done: u64 = 0
+    pub all: u64 = 0
+    pub day: u64 = 0
+    pub range_trips: u64 = 0
+    pub range_pax: u64 = 0
+    pub range_done_pax: u64 = 0
+}
+
+/// Un tramo del mapa entre dos aeropuertos, sin sentido: vale para la ida y el regreso.
+@derive(Eq, Show) pub struct Leg { pub a: str, pub b: str }
+
+pub fn leg_between(x: str, y: str) -> Leg {
+    if x < y { Leg { a: x.clone(), b: y.clone() } } else { Leg { a: y.clone(), b: x.clone() } }
+}
+
+pub fn Leg.text(l: Leg) -> str { "${l.a} – ${l.b}" }
+
+/// ¿Pasa el trayecto por ese tramo? Los códigos sin coordenadas se saltan, igual que al dibujar el mapa.
+pub fn flies(t: model.Trip, l: Leg) -> bool {
+    let prev = ""
+    for code in t.route {
+        if geo.find(code) is .None { continue }
+        if prev == l.a && code == l.b || prev == l.b && code == l.a { return true }
+        prev = code.clone()
+    }
+    false
+}
+
+/// Los datos y lo que el usuario ha elegido ver.
+pub struct Book {
+    pub trips: Vec<model.Trip> = []
+    pub now_co: i64 = 0
+    pub tab: Tab = Tab.Next
+    pub range: Range = Range.Month
+    pub airline: str = ""
+    pub query: str = ""
+    /// uid del trayecto elegido; "" = ninguno. Ver `focused`.
+    pub chosen: str = ""
+    /// Ruta pulsada en el mapa: el listado muestra solo a quienes viajan en ella.
+    pub leg: Option<Leg> = .None
+    /// Día de apertura pulsado en el gráfico, contado desde 1970. Manda sobre la pestaña y el rango:
+    /// el listado y el mapa muestran justo lo que cuenta esa barra.
+    pub day: Option<i64> = .None
+    /// Derivados, recalculados por `refresh`.
+    pub shown: Vec<u64> = []
+    /// Lo que enseña el listado: `shown`, o solo los de la ruta pulsada. El mapa sigue con `shown`.
+    pub listed: Vec<u64> = []
+    pub sel: Option<u64> = .None
+    pub totals: Totals = Totals {}
+    pub airlines: Vec<AirlineCount> = []
+    pub bars: Vec<DayBar> = []
+}
+
+pub fn Range.minutes(r: Range) -> i64 {
+    match r { .Day => 1440, .Week => 10080, .Month => 43200, .All => 5_256_000 }
+}
+
+/// Un trayecto sigue vivo hasta que sale el vuelo; sin hora de vuelo, hasta 3 días tras la apertura.
+pub fn live(t: model.Trip, now_co: i64) -> bool {
+    if t.departs_co != 0 { now_co < t.departs_co } else { now_co < t.opens_co + 4320 }
+}
+
+pub fn in_tab(t: model.Trip, tab: Tab, now_co: i64) -> bool {
+    if !live(t, now_co) { return false }
+    let p = t.phase(now_co)
+    match tab {
+        .Next => p is .Waiting | .Open | .Review
+        .Open => p is .Open
+        .Review => p is .Review
+        .Done => p is .Done
+        .All => true
+    }
+}
+
+priv fn in_range(t: model.Trip, r: Range, now_co: i64) -> bool { t.opens_co < now_co + r.minutes() }
+
+/// Baja a ASCII minúsculas sin tildes para que "Peñaloza" y "PENALOZA" coincidan.
+pub fn fold(s: str) -> str {
+    let out = ""
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 {
+            push_ascii(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+            i += 1
+        } else {
+            if c == 0xC3 && i + 1 < b.len() {
+                let d = b[i + 1] | 0x20
+                let m: u8 = match d {
+                    0xA1 => 'a', 0xA9 => 'e', 0xAD => 'i', 0xB1 => 'n', 0xB3 => 'o', 0xBA => 'u', 0xBC => 'u', _ => 0
+                }
+                if m != 0 { push_ascii(mut out, m) }
+            }
+            i += 1
+            while i < b.len() && (b[i] & 0xC0) == 0x80 { i += 1 }
+        }
+    }
+    out
+}
+
+const ASCII: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+priv fn push_ascii(mut out: str, c: u8) {
+    if c < 32 || c > 126 { return }
+    let i = (c - 32).to_u64()
+    out.push(ASCII[i..i + 1])
+}
+
+/// Cada palabra debe aparecer en algún dato: "ana lopez" encuentra "LOPEZ/ANA".
+pub fn matches(t: model.Trip, needle: str) -> bool {
+    for word in needle.split(" ") { if !word.is_empty() && !has_word(t, word) { return false } }
+    true
+}
+
+priv fn has_word(t: model.Trip, needle: str) -> bool {
+    if fold(t.holder).contains(needle) || fold(t.locator).contains(needle) || fold(t.airline).contains(needle) { return true }
+    for p in t.pax { if fold(p).contains(needle) { return true } }
+    for c in t.route { if fold(c).contains(needle) { return true } }
+    false
+}
+
+/// Recalcula todo lo derivado. Se llama solo cuando cambian datos, filtros o el minuto.
+pub fn Book.refresh(mut b: Book) {
+    let now = b.now_co
+    let needle = fold(b.query.trim())
+    let tot = Totals {}
+    let shown: Vec<u64> = []
+    let airlines: Vec<AirlineCount> = []
+    let bars: Vec<DayBar> = Vec.filled(TIMELINE_DAYS, DayBar {})
+    let today = now - now % 1440
+    // Un día ya pasado, o que se quedó sin trayectos, deja de estar elegido.
+    if b.day is .Some(d) && !b.opens_on(d) { b.day = .None }
+    let chosen: Option<u64> = .None
+    let i: u64 = 0
+    for t in b.trips {
+        let ix = i
+        i += 1
+        let on_day = b.day == Option.Some(t.opens_co / 1440)
+        if t.uid == b.chosen && (live(t, now) || on_day) { chosen = .Some(ix) }
+        let airline_ok = b.airline.is_empty() || b.airline == t.airline
+        if live(t, now) && in_range(t, b.range, now) && in_tab(t, Tab.Next, now) { bump(mut airlines, t.airline) }
+        // Con una aerolínea elegida, contadores, gráfico, tabla y mapa hablan solo de ella.
+        if !airline_ok { continue }
+        let day = (t.opens_co - today) / 1440
+        if t.opens_co >= today && day < TIMELINE_DAYS.to_i64() {
+            let k = day.to_u64()
+            bars[k].trips += 1
+            bars[k].pax += t.pax_count()
+            if t.status is .Done { bars[k].done += t.pax_count() }
+        }
+        if on_day { shown.push(ix) }
+        if !live(t, now) { continue }
+        let n = t.pax_count()
+        let p = t.phase(now)
+        // Los contadores siguen el rango elegido, igual que la tabla y el mapa.
+        let near = in_range(t, b.range, now)
+        if near { tot.all += 1 }
+        match p {
+            .Open => { tot.open += 1; tot.open_pax += n }
+            .Review => { if near { tot.review += 1 } }
+            .Done => { if near { tot.done += 1 } }
+            .Waiting => { if t.opens_co < now + 1440 { tot.day += 1 } }
+            .Flown => {}
+        }
+        if near && in_tab(t, Tab.Next, now) { tot.next += 1 }
+        if near {
+            tot.range_trips += 1
+            tot.range_pax += n
+            if p is .Done { tot.range_done_pax += n }
+        }
+        // Una búsqueda mira en todos los trayectos vigentes, no solo en la pestaña actual.
+        let scope_ok = if needle.is_empty() { near && in_tab(t, b.tab, now) } else { true }
+        if b.day is .None && scope_ok && matches(t, needle) { shown.push(ix) }
+    }
+    // La aerolínea elegida sigue en la lista aunque se quede sin trayectos: si no, no habría cómo quitar el filtro.
+    if !b.airline.is_empty() && !names(airlines, b.airline) { airlines.push(AirlineCount { name: b.airline.clone(), n: 0 }) }
+    airlines.sort_by { (x: AirlineCount, y: AirlineCount) -> Ordering => y.n.cmp(x.n) }
+    let listed: Vec<u64> = []
+    if b.leg is .Some(l) {
+        for ix in shown { if flies(b.trips[ix], l) { listed.push(ix) } }
+    }
+    // Si con los filtros actuales nadie viaja en esa ruta, deja de estar elegida.
+    if listed.is_empty() { b.leg = .None; listed = shown.clone() }
+    b.sel = if chosen is .Some(c) { .Some(c) } else if b.focused() { most_urgent(b.trips, listed, now) } else { .None }
+    b.shown = shown
+    b.listed = listed
+    b.airlines = airlines
+    b.bars = bars
+    b.totals = tot
+}
+
+/// Con una fecha, una ruta o una búsqueda se abre la ficha más urgente del resultado. En la vista
+/// inicial no se elige nada: ni ruta resaltada ni reserva abierta.
+priv fn Book.focused(b: Book) -> bool { b.day is .Some || b.leg is .Some || !b.query.trim().is_empty() }
+
+/// ¿Abre algún check-in ese día, con la aerolínea elegida? Solo de hoy en adelante, como el gráfico.
+priv fn Book.opens_on(b: Book, day: i64) -> bool {
+    if day < b.now_co / 1440 { return false }
+    for t in b.trips { if t.opens_co / 1440 == day && (b.airline.is_empty() || b.airline == t.airline) { return true } }
+    false
+}
+
+/// Trayectos y pasajeros de una ruta entre los que muestra el mapa.
+pub fn Book.count(b: Book, l: Leg) -> (u64, u64) {
+    let trips: u64 = 0
+    let pax: u64 = 0
+    for ix in b.shown {
+        if flies(b.trips[ix], l) { trips += 1; pax += b.trips[ix].pax_count() }
+    }
+    (trips, pax)
+}
+
+/// Primero lo ya abierto, luego lo próximo a abrir; "Por revisar" y "Hecho" solo si no hay otra cosa.
+priv fn most_urgent(trips: Vec<model.Trip>, shown: Vec<u64>, now: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let rank: u64 = 9
+    for ix in shown {
+        let r: u64 = match trips[ix].phase(now) { .Open => 0, .Waiting => 1, .Review => 2, .Done => 3, .Flown => 4 }
+        if r < rank { rank = r; best = .Some(ix) }
+    }
+    best
+}
+
+priv fn names(xs: Vec<AirlineCount>, name: str) -> bool {
+    for x in xs { if x.name == name { return true } }
+    false
+}
+
+priv fn bump(mut xs: Vec<AirlineCount>, name: str) {
+    for i in 0..xs.len() {
+        if xs[i].name == name { xs[i].n += 1; return }
+    }
+    xs.push(AirlineCount { name: name.clone(), n: 1 })
+}
+
+const MONTHS: [str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+const DAYS: [str; 7] = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"]
+
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn month_name(m: i64) -> str { if m >= 1 && m <= 12 { MONTHS[(m - 1).to_u64()].clone() } else { "" } }
+
+pub fn clock(t: i64) -> str {
+    let c = model.civil_from_minutes(t)
+    "${two(c.hh)}:${two(c.mm)}"
+}
+
+/// "mié 30 dic"
+pub fn day_text(t: i64) -> str {
+    let c = model.civil_from_minutes(t)
+    "${DAYS[c.wd.to_u64()]} ${c.d} ${month_name(c.m)}"
+}
+
+/// "mié 30 dic · 20:40", o "por confirmar" si no hay hora.
+pub fn when_text(t: i64) -> str { if t <= 0 { "por confirmar" } else { "${day_text(t)} · ${clock(t)}" } }
+
+/// Cuenta atrás corta: "12 min", "3 h 05 m", "4 d 6 h".
+pub fn span_text(mins: i64) -> str {
+    let m = if mins < 0 { 0 - mins } else { mins }
+    if m < 60 { return "$m min" }
+    if m < 2880 { return "${m / 60} h ${two(m % 60)} m" }
+    "${m / 1440} d ${m % 1440 / 60} h"
+}
+
+pub fn route_text(t: model.Trip) -> str {
+    if t.route.is_empty() { return "ruta sin datos" }
+    std.text.join(t.route, " → ")
+}
+
+/// "PEREZ GOMEZ/ANA MARIA" -> "Ana Maria Perez Gomez".
+pub fn person(raw: str) -> str {
+    let out = ""
+    let at = raw.find("/") ?? std.u64.MAX
+    if at < raw.len() {
+        out.push(title_case(raw[at + 1..raw.len()].trim()))
+        out.push(" ")
+        out.push(title_case(raw[0..at].trim()))
+        return out
+    }
+    title_case(raw.trim())
+}
+
+pub fn title_case(s: str) -> str {
+    let out = ""
+    let start = true
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 {
+            let up = c >= 'A' && c <= 'Z'
+            let lo = c >= 'a' && c <= 'z'
+            push_ascii(mut out, if start && lo { c - 32 } else if !start && up { c + 32 } else { c })
+            start = !(up || lo || c == '\'')
+            i += 1
+        } else {
+            let j = i + 1
+            while j < b.len() && (b[j] & 0xC0) == 0x80 { j += 1 }
+            let ch = s[i..j].clone()
+            if start { out.push(ch) } else { let low = lower_accent(ch); out.push(low) }
+            start = false
+            i = j
+        }
+    }
+    out
+}
+
+priv fn lower_accent(ch: str) -> str {
+    match ch { "Á" => "á", "É" => "é", "Í" => "í", "Ó" => "ó", "Ú" => "ú", "Ñ" => "ñ", "Ü" => "ü", _ => ch.clone() }
+}
+
+/// Enlace al evento en Google Calendar: base64 de "<id> <calendario>", con @gmail.com abreviado a @m.
+pub fn event_url(uid: str, calendar: str) -> str {
+    if uid.is_empty() || calendar.is_empty() { return "https://calendar.google.com/calendar/u/0/r" }
+    let raw = "$uid ${calendar.replace("@gmail.com", "@m")}"
+    let e = std.enc.base64_str(std.bytes.of_str(raw), std.enc.Base64.Standard)
+    let end = e.len()
+    while end > 0 && e.byte(end - 1) == '=' { end -= 1 }
+    "https://www.google.com/calendar/event?eid=${e[0..end]}"
+}
+
+/// Saca el calendario de la dirección iCal ("…/ical/<id>/private-…/basic.ics"), con %40 decodificado.
+pub fn calendar_of(url: str) -> str {
+    let at = url.find("/ical/") ?? std.u64.MAX
+    if at >= url.len() { return "" }
+    let rest = url[at + 6..url.len()]
+    let end = rest.find("/") ?? 0
+    let id = rest[0..end].clone()
+    id.replace("%40", "@").clone()
+}

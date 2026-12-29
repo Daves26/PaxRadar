@@ -1,0 +1,402 @@
+/// Estado de la ventana y reacción a los mensajes. Los efectos (red, disco, abrir enlaces) se
+/// apuntan en `Want` y los ejecuta el bucle principal, para que `update` siga siendo pura.
+namespace app
+
+@derive(Copy, Eq, Show) pub enum Sync { Idle, Loading, Failed }
+
+@derive(Eq) pub enum Msg {
+    Tab(Tab)
+    Range(Range)
+    Airline(str)
+    Query(str)
+    Pick(str)
+    Step(i64)
+    Zoom(f32)
+    Fit
+    MapDown { x: f32, y: f32 }
+    MapMove { x: f32, y: f32 }
+    MapUp
+    MapCancel
+    HoverLine(u64)
+    LegClear
+    MapWheel { x: f32, y: f32, dy: f32 }
+    Win(ui.WindowInfo)
+    Clock
+    Poll
+    PulseEnd
+    Sync
+    OpenCheckin
+    OpenEvent
+    CopyLocator
+    Setup(bool)
+    SetupUrl(str)
+    SetupSave
+    SetupForget
+    OpenGoogle
+    HoverDay(u64)
+    PickDay(u64)
+    DayClear
+    /// Clic fuera de cualquier fecha, ruta o pasajero.
+    Reset
+    /// Clic en una zona que no hace nada pero tampoco cuenta como «fuera».
+    Stay
+}
+
+/// Efectos pendientes para el bucle principal.
+pub struct Want {
+    pub sync: bool = false
+    pub raster: bool = true
+    pub open: str = ""
+    pub copy: str = ""
+    pub save_url: bool = false
+    pub forget: bool = false
+    pub clock: bool = false
+}
+
+@derive(Eq) pub struct Stop { pub code: str, pub pax: u64, pub lon: f32, pub lat: f32, pub hot: bool }
+/// `from` y `to` son posiciones en `Ui.stops`.
+@derive(Copy) pub struct Line { pub a: geo.P, pub b: geo.P, pub from: u64, pub to: u64, pub hot: bool }
+
+pub const NO_DAY: u64 = 9999
+
+pub struct Ui {
+    pub book: Book = Book {}
+    pub win: ui.WindowInfo = ui.WindowInfo { w: 1480.0, h: 940.0, scale: 1.0, focused: true }
+    pub img: ui.ImageId = ui.ImageId.none()
+    pub cam: geo.Camera = geo.Camera { lon: -45.0, lat: 20.0, ppd: 6.0 }
+    /// Mientras el usuario no mueva el mapa, la cámara encuadra las rutas visibles.
+    pub auto_cam: bool = true
+    pub drag: Option<geo.P> = .None
+    /// El ratón ya se movió lo bastante para ser un arrastre y no un clic.
+    pub panned: bool = false
+    pub hover_line: u64 = 9999
+    pub stops: Vec<Stop> = []
+    pub lines: Vec<Line> = []
+    pub hover_day: u64 = 9999
+    pub sync: Sync = Sync.Idle
+    pub sync_error: str = ""
+    pub synced_co: i64 = 0
+    pub last_sweep: str = ""
+    pub connected: bool = false
+    /// "Demo" o "Archivo" cuando los datos no vienen del calendario.
+    pub sample: str = ""
+    pub setup: bool = false
+    pub setup_url: str = ""
+    pub setup_error: str = ""
+    pub toast: str = ""
+    pub toast_co: i64 = 0
+    pub calendar: str = ""
+    /// El pulso corre unos segundos tras elegir una ruta; en reposo la ventana no repinta nada.
+    pub pulse: bool = true
+    pub pulse_gen: u64 = 0
+    pub want: Want = Want {}
+}
+
+/// Medidas de la rejilla, derivadas solo del tamaño de la ventana.
+@derive(Copy) pub struct Lay { pub mid_w: f32, pub map_h: f32, pub chart_h: f32, pub body_h: f32 }
+
+pub const SIDE_W: f32 = 252.0
+pub const RIGHT_W: f32 = 424.0
+pub const GAP: f32 = 14.0
+pub const HEAD_H: f32 = 60.0
+
+pub fn lay(w: f32, h: f32) -> Lay {
+    let body_h = std.num.max(h - HEAD_H - GAP, 420.0)
+    let mid_w = std.num.max(w - SIDE_W - RIGHT_W - GAP * 3.0, 320.0)
+    let chart_h: f32 = if body_h > 760.0 { 268.0 } else { 214.0 }
+    Lay { mid_w, chart_h, body_h, map_h: body_h - chart_h - GAP }
+}
+
+pub fn Ui.selected(s: Ui) -> Option<u64> { s.book.sel }
+
+/// Recalcula filtros, paradas y líneas del mapa.
+pub fn Ui.refresh(mut s: Ui) {
+    s.book.refresh()
+    let stops: Vec<Stop> = []
+    let lines: Vec<Line> = []
+    let sel = s.book.sel ?? std.u64.MAX
+    for ix in s.book.shown {
+        if ix != sel { add_route(s.book.trips[ix], false, mut stops, mut lines) }
+    }
+    // Recién pulsada una ruta se resalta solo ella; al elegir un pasajero, todo su recorrido.
+    let whole = s.book.leg is .None || !s.book.chosen.is_empty()
+    if sel < s.book.trips.len() { add_route(s.book.trips[sel], whole, mut stops, mut lines) }
+    if !whole && s.book.leg is .Some(l) { light(l, mut stops, mut lines) }
+    s.stops = stops
+    s.lines = lines
+    s.hover_line = NO_LINE
+    if s.auto_cam { s.fit() }
+    s.want.raster = true
+}
+
+/// Enciende solo el tramo elegido.
+priv fn light(l: Leg, mut stops: Vec<Stop>, mut lines: Vec<Line>) {
+    for i in 0..stops.len() { if stops[i].code == l.a || stops[i].code == l.b { stops[i].hot = true } }
+    for i in 0..lines.len() {
+        if leg_between(stops[lines[i].from].code, stops[lines[i].to].code) == l { lines[i].hot = true }
+    }
+}
+
+priv fn add_route(t: model.Trip, hot: bool, mut stops: Vec<Stop>, mut lines: Vec<Line>) {
+    let prev: Option<u64> = .None
+    let n = t.pax_count()
+    for code in t.route {
+        let .Some(a) = geo.find(code) else { continue }
+        let at = add_stop(mut stops, code, a, n, hot)
+        if prev is .Some(p) { add_line(mut lines, stops, p, at, hot) }
+        prev = .Some(at)
+    }
+}
+
+/// Devuelve la posición de la parada.
+priv fn add_stop(mut stops: Vec<Stop>, code: str, a: geo.Airport, n: u64, hot: bool) -> u64 {
+    for i in 0..stops.len() {
+        if stops[i].code == code {
+            stops[i].pax += n
+            if hot { stops[i].hot = true }
+            return i
+        }
+    }
+    stops.push(Stop { code: code.clone(), pax: n, lon: a.lon, lat: a.lat, hot })
+    stops.len() - 1
+}
+
+priv fn add_line(mut lines: Vec<Line>, stops: Vec<Stop>, from: u64, to: u64, hot: bool) {
+    let a = geo.P { x: stops[from].lon, y: stops[from].lat }
+    let b = geo.P { x: stops[to].lon, y: stops[to].lat }
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.from == from && l.to == to || l.from == to && l.to == from {
+            if hot { lines[i] = Line { a, b, from, to, hot } }
+            return
+        }
+    }
+    lines.push(Line { a, b, from, to, hot })
+}
+
+/// Tras una elección del usuario: recalcula, encuadra la ruta y lanza el pulso.
+pub fn Ui.look(mut s: Ui) {
+    s.auto_cam = true
+    s.pulse_on()
+}
+
+priv fn Ui.pulse_on(mut s: Ui) {
+    s.pulse = true
+    s.pulse_gen += 1
+    s.refresh()
+}
+
+pub fn Ui.fit(mut s: Ui) {
+    let pts: Vec<geo.P> = []
+    // Al elegir una fecha se encuadran todas sus rutas; con un pasajero elegido, solo la suya.
+    let whole = s.book.day is .Some && s.book.chosen.is_empty()
+    for p in s.stops { if p.hot && !whole { pts.push(geo.P { x: p.lon, y: p.lat }) } }
+    if pts.is_empty() { for p in s.stops { pts.push(geo.P { x: p.lon, y: p.lat }) } }
+    let l = lay(s.win.w, s.win.h)
+    s.cam = geo.fit(pts.view_of(), l.mid_w, l.map_h, 96.0)
+}
+
+pub fn Ui.say(mut s: Ui, text: str) {
+    s.toast = text.clone()
+    s.toast_co = s.book.now_co
+}
+
+pub fn https_or(url: str, airline: str) -> str {
+    if is_airline_url(url) { return url.clone() }
+    airline_url(airline)
+}
+
+/// El enlace sale del texto del evento, que puede haber escrito otra persona en una invitación:
+/// solo se abre si es de una aerolínea conocida.
+pub fn is_airline_url(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    let rest = url[8..]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' { end = i; break }
+        if c == '@' || c == ':' || c == '\\' { return false }
+    }
+    let host = fold(rest[0..end])
+    for d in AIRLINE_HOSTS { if host == d || host.ends_with(".$d") { return true } }
+    false
+}
+
+const AIRLINE_HOSTS: [str; 30] = [
+    "avianca.com", "copaair.com", "latamairlines.com", "latam.com", "wingo.com", "clicair.co", "clicair.com", "satena.com", "jetsmart.com", "iberia.com",
+    "aireuropa.com", "airfrance.es", "airfrance.com", "airfrance.com.co", "klm.com", "klm.com.co", "aeromexico.com", "arajet.com", "aa.com", "united.com",
+    "delta.com", "jetblue.com", "spirit.com", "lufthansa.com", "turkishairlines.com", "volaris.com", "vivaaerobus.com", "ita-airways.com", "skyairline.com", "aerolineas.com.ar",
+]
+
+pub fn airline_url(airline: str) -> str {
+    match airline {
+        "AVIANCA" => "https://www.avianca.com/es/tu-reserva/check-in-online/"
+        "COPA" => "https://www.copaair.com"
+        "LATAM" => "https://www.latamairlines.com/co/es"
+        "WINGO" => "https://www.wingo.com/centro-de-ayuda/check-in"
+        "CLIC" => "https://clicair.co"
+        "SATENA" => "https://www.satena.com"
+        "AIR FRANCE" => "https://wwws.airfrance.es"
+        "AEROMEXICO" => "https://aeromexico.com"
+        "KLM" => "https://www.klm.com"
+        "IBERIA" => "https://www.iberia.com"
+        "AIR EUROPA" => "https://www.aireuropa.com"
+        _ => ""
+    }
+}
+
+pub fn update(mut s: Ui, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tab(t) => { s.book.tab = t; s.book.day = .None; s.book.chosen = ""; s.look() }
+        .Range(r) => { s.book.range = r; s.book.day = .None; s.look() }
+        .Airline(a) => {
+            s.book.airline = if s.book.airline == a { "" } else { a }
+            s.book.chosen = ""
+            s.look()
+        }
+        .Query(q) => { s.book.query = q; s.book.day = .None; s.book.leg = .None; s.book.chosen = ""; s.look() }
+        .Pick(uid) => { s.book.chosen = uid; s.look() }
+        .Step(d) => step(mut s, d)
+        .Zoom(f) => {
+            let l = lay(s.win.w, s.win.h)
+            s.cam = geo.zoom_at(s.cam, l.mid_w, l.map_h, l.mid_w * 0.5, l.map_h * 0.5, f)
+            s.auto_cam = false
+            s.want.raster = true
+        }
+        .Fit => { s.auto_cam = true; s.fit(); s.want.raster = true }
+        .MapDown { x, y } => { s.drag = .Some(geo.P { x, y }); s.panned = false }
+        .MapMove { x, y } => {
+            if s.drag is .Some(d) {
+                // Un temblor de la mano al pulsar no mueve el mapa.
+                let dx = x - d.x
+                let dy = y - d.y
+                if !s.panned && dx * dx + dy * dy < 16.0 { return }
+                s.panned = true
+                let l = lay(s.win.w, s.win.h)
+                s.cam = geo.pan(s.cam, l.mid_w, l.map_h, x - d.x, y - d.y)
+                s.drag = .Some(geo.P { x, y })
+                s.auto_cam = false
+                s.want.raster = true
+            }
+        }
+        .MapUp => {
+            let press = s.drag
+            s.drag = .None
+            if press is .Some(p) && !s.panned { click_map(mut s, p) }
+        }
+        .MapCancel => s.drag = .None
+        .HoverLine(i) => s.hover_line = i
+        .LegClear => pick_leg(mut s, .None)
+        .MapWheel { x, y, dy } => wheel_map(mut s, x, y, dy)
+        .Win(info) => {
+            let resized = info.w != s.win.w || info.h != s.win.h || info.scale != s.win.scale
+            s.win = info
+            if resized {
+                if s.auto_cam { s.fit() }
+                s.want.raster = true
+            }
+        }
+        .Clock => s.want.clock = true
+        .Poll => {}
+        .PulseEnd => s.pulse = false
+        .Sync => if s.connected && !(s.sync is .Loading) { s.want.sync = true }
+        .OpenCheckin => open_checkin(mut s)
+        .OpenEvent => {
+            // Sin reserva elegida abre el calendario entero.
+            s.want.open = event_url(if s.book.sel is .Some(ix) { s.book.trips[ix].uid.clone() } else { "" }, s.calendar)
+        }
+        .CopyLocator => {
+            if s.book.sel is .Some(ix) {
+                let loc = s.book.trips[ix].locator.clone()
+                if loc.is_empty() { s.say("El evento no trae localizador"); return }
+                s.say("Localizador $loc copiado")
+                s.want.copy = loc
+            }
+        }
+        .Setup(on) => { s.setup = on; s.setup_error = ""; s.setup_url = "" }
+        .SetupUrl(u) => { s.setup_url = u; s.setup_error = "" }
+        .SetupSave => s.want.save_url = true
+        .SetupForget => s.want.forget = true
+        .OpenGoogle => s.want.open = "https://calendar.google.com/calendar/u/0/r/settings"
+        .HoverDay(d) => s.hover_day = d
+        .PickDay(i) => pick_day(mut s, i)
+        .DayClear => { s.book.day = .None; s.book.chosen = ""; s.look() }
+        .Reset => reset(mut s)
+        .Stay => {}
+    }
+}
+
+/// Rueda hacia arriba (dy negativo) acerca; hacia abajo aleja. El punto bajo el ratón no se mueve.
+priv fn wheel_map(mut s: Ui, x: f32, y: f32, dy: f32) {
+    let l = lay(s.win.w, s.win.h)
+    s.cam = geo.zoom_at(s.cam, l.mid_w, l.map_h, x, y, if dy < 0.0 { 1.18 } else { 0.8475 })
+    s.auto_cam = false
+    s.want.raster = true
+}
+
+/// Vuelve a la vista inicial: sin fecha, ruta ni pasajero elegidos y con el mapa encuadrado.
+/// La pestaña, el rango, la aerolínea y la búsqueda se quedan: tienen su propio control a la vista.
+priv fn reset(mut s: Ui) {
+    if s.setup || !s.connected { return }
+    // Sin nada que deshacer no hay por qué repintar ni relanzar el pulso.
+    if s.book.day is .None && s.book.leg is .None && s.book.chosen.is_empty() && s.auto_cam { return }
+    s.book.day = .None
+    s.book.leg = .None
+    s.book.chosen = ""
+    s.look()
+}
+
+/// Pulsar una barra elige su día; pulsarla otra vez, o pulsar un día sin aperturas, vuelve al inicio.
+priv fn pick_day(mut s: Ui, i: u64) {
+    let day = s.book.now_co / 1440 + i.to_i64()
+    if i >= s.book.bars.len() || s.book.bars[i].trips == 0 || s.book.day == Option.Some(day) { reset(mut s); return }
+    s.book.day = .Some(day)
+    s.book.leg = .None
+    s.book.chosen = ""
+    s.book.query = ""
+    s.look()
+}
+
+/// Posición en el gráfico del día elegido, o `NO_DAY`.
+pub fn Ui.day_index(s: Ui) -> u64 {
+    if s.book.day is .Some(d) { (d - s.book.now_co / 1440).to_u64() } else { NO_DAY }
+}
+
+/// Pulsar una ruta la elige; pulsarla otra vez la suelta. Una zona vacía vuelve al inicio.
+priv fn click_map(mut s: Ui, p: geo.P) {
+    let l = lay(s.win.w, s.win.h)
+    let hit = leg_of(s, line_at(s, ui.Size { w: l.mid_w, h: l.map_h }, p.x, p.y))
+    if hit is .None { reset(mut s); return }
+    pick_leg(mut s, if hit == s.book.leg { .None } else { hit })
+}
+
+/// La cámara se queda donde está: el usuario acaba de pulsar ahí.
+priv fn pick_leg(mut s: Ui, move l: Option<Leg>) {
+    s.book.leg = l
+    s.book.chosen = ""
+    s.auto_cam = false
+    s.pulse_on()
+}
+
+/// Abre la web de la aerolínea con el localizador ya en el portapapeles. La app nunca envía nada.
+priv fn open_checkin(mut s: Ui) {
+    let .Some(ix) = s.book.sel else { return }
+    let url = https_or(s.book.trips[ix].url, s.book.trips[ix].airline)
+    if url.is_empty() { s.say("El evento no trae un enlace de check-in de una aerolínea conocida"); return }
+    let loc = s.book.trips[ix].locator.clone()
+    if loc.is_empty() { s.say("Este evento no trae localizador: búscalo antes del check-in") } else { s.say("Localizador $loc copiado: pégalo en la web de la aerolínea") }
+    s.want.copy = loc
+    s.want.open = url
+}
+
+priv fn step(mut s: Ui, d: i64) {
+    let n = s.book.listed.len().to_i64()
+    if n == 0 { return }
+    let sel = s.book.sel ?? std.u64.MAX
+    // Sin nada elegido, la flecha abajo entra por la primera fila y la flecha arriba por la última.
+    let at: i64 = if d > 0 { -1 } else { n }
+    for i in 0..s.book.listed.len() { if s.book.listed[i] == sel { at = i.to_i64() } }
+    let to = std.num.clamp(at + d, 0, n - 1)
+    s.book.chosen = s.book.trips[s.book.listed[to.to_u64()]].uid.clone()
+    s.look()
+}

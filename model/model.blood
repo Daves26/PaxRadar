@@ -1,0 +1,94 @@
+/// Tipos compartidos entre `feed`, `geo`, `win` y `app`.
+/// Todas las horas son "minutos civiles": días desde 1970-01-01 * 1440 + hh*60 + mm, sin zona.
+/// `*_co` = hora de Colombia (UTC-5, sin horario de verano).
+namespace model
+
+@derive(Copy, Eq, Show) pub enum Dir { Ida, Regreso, Otro }
+
+/// Estado que lleva el título del evento: "✅ Hecho ·", "⛔ Revisar ·" o sin prefijo.
+@derive(Copy, Eq, Show) pub enum Status { Pending, Done, Review }
+
+/// Lo que la app muestra en un instante dado.
+@derive(Copy, Eq, Show) pub enum Phase { Waiting, Open, Done, Review, Flown }
+
+/// Un vuelo. `from`/`to` son códigos IATA en mayúsculas.
+@derive(Eq, Show) pub struct Leg {
+    pub flight: str
+    pub from: str
+    pub to: str
+    /// Salida en hora local del aeropuerto; 0 si no se conoce.
+    pub depart: i64 = 0
+    /// Salida en hora de Colombia; 0 si no se conoce.
+    pub depart_co: i64 = 0
+}
+
+/// Un trayecto (un evento de check-in del calendario).
+@derive(Eq, Show) pub struct Trip {
+    pub uid: str
+    pub airline: str
+    pub holder: str
+    pub extra: u64 = 0
+    pub locator: str
+    pub dir: Dir = Dir.Otro
+    /// Ruta del título, p. ej. ["BGA", "BOG", "CUN"].
+    pub route: Vec<str> = []
+    pub legs: Vec<Leg> = []
+    pub pax: Vec<str> = []
+    pub status: Status = Status.Pending
+    /// Hora del evento: cuándo abre el check-in (Colombia).
+    pub opens_co: i64 = 0
+    /// Salida del primer vuelo (Colombia); 0 si no se conoce.
+    pub departs_co: i64 = 0
+    /// "Over", "Price", "Avianca directo", "Wingo directo" o "".
+    pub source: str
+    pub url: str
+    /// Último aviso útil de la descripción ("Falta: ...", notas), o "".
+    pub note: str
+}
+
+pub fn Trip.phase(t: Trip, now_co: i64) -> Phase {
+    if t.departs_co != 0 && now_co >= t.departs_co { return Phase.Flown }
+    match t.status {
+        .Done => Phase.Done
+        .Review => Phase.Review
+        .Pending => if now_co >= t.opens_co { Phase.Open } else { Phase.Waiting }
+    }
+}
+
+pub fn Trip.pax_count(t: Trip) -> u64 {
+    let titled = t.extra + 1
+    if t.pax.len() > titled { t.pax.len() } else { titled }
+}
+
+/// Fecha civil a días desde 1970-01-01 (algoritmo de Hinnant).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe = yy - era * 400
+    let mp = (m + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@derive(Copy, Eq, Show) pub struct Civil { pub y: i64, pub m: i64, pub d: i64, pub hh: i64, pub mm: i64, pub wd: i64 }
+
+pub fn civil_minutes(y: i64, m: i64, d: i64, hh: i64, mm: i64) -> i64 {
+    days_from_civil(y, m, d) * 1440 + hh * 60 + mm
+}
+
+/// Inversa de `civil_minutes`. `wd`: 0 = domingo. Solo fechas desde 1970.
+pub fn civil_from_minutes(t: i64) -> Civil {
+    let days = t / 1440
+    let rest = t % 1440
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    Civil { y, m, d, hh: rest / 60, mm: rest % 60, wd: (days + 4) % 7 }
+}

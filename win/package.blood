@@ -1,0 +1,26 @@
+Package {
+    name: "win"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "GetLastError", "Sleep", "CloseHandle", "GetSystemTimeAsFileTime",
+            "GetEnvironmentVariableW", "CreateDirectoryW", "CreateFileW", "GetFileSizeEx",
+            "ReadFile", "WriteFile", "FlushFileBuffers", "MoveFileExW", "DeleteFileW",
+            "LocalAlloc", "LocalFree", "GlobalAlloc", "GlobalLock", "GlobalUnlock", "GlobalFree",
+            "RtlMoveMemory", "RtlZeroMemory",
+            "CryptProtectData", "CryptUnprotectData",
+            "WinHttpOpen", "WinHttpSetTimeouts", "WinHttpSetOption", "WinHttpConnect",
+            "WinHttpOpenRequest", "WinHttpSendRequest", "WinHttpReceiveResponse",
+            "WinHttpQueryHeaders", "WinHttpReadData", "WinHttpCloseHandle",
+            "GetActiveWindow", "OpenClipboard", "EmptyClipboard", "SetClipboardData", "CloseClipboard",
+            "ShellExecuteW",
+        ]
+        windows: Link {
+            libs: ["kernel32", "user32", "winhttp", "crypt32", "shell32"]
+            // Se cargan al primer uso: no pesan en el arranque de la app.
+            ld_flags: ["-Wl,/DELAYLOAD:winhttp.dll", "-Wl,/DELAYLOAD:crypt32.dll", "-Wl,/DELAYLOAD:shell32.dll"]
+        }
+    }
+}

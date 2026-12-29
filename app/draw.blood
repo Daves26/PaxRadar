@@ -1,0 +1,872 @@
+/// Dibujo de la ventana. Solo se ejecuta cuando cambia el estado: el mapa es una textura y las
+/// rutas animadas avanzan en la GPU sin volver a pasar por aquí.
+namespace app
+
+const C_BG: u32 = 0x0A0A0C
+const C_PANEL: u32 = 0x0D0D0F
+const C_CARD: u32 = 0x111114
+const C_RAISED: u32 = 0x19191D
+const C_LINE: u32 = 0x232328
+const C_TEXT: u32 = 0xEDEDF0
+const C_SOFT: u32 = 0xA3A3AD
+const C_MUTED: u32 = 0x73737D
+const C_VIOLET: u32 = 0x8B7CF6
+const C_LILAC: u32 = 0xC4B8FF
+const C_PALE: u32 = 0xE6E0FF
+const C_GREEN: u32 = 0x6FCF97
+const C_AMBER: u32 = 0xE8B45A
+
+pub const FACE_ICON: u8 = 16
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn veil(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+priv fn t(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    let st = v.style(ui.Style { font: ui.Font { size_pt: size, face, explicit_face: true, tabular_digits: true }, color: .Some(ink(rgb)) })
+    v.text(key, text, st)
+}
+
+priv fn icon(mut v: ui.View<Msg>, key: str, glyph: str, size: f32, rgb: u32) {
+    t(mut v, key, glyph, size, FACE_ICON, rgb)
+}
+
+/// Texto en una línea, con puntos suspensivos si no cabe en `max` puntos.
+priv fn t_fit(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32, max: f32) {
+    let font = ui.Font { size_pt: size, face, explicit_face: true, tabular_digits: true }
+    if v.measure_text(text, font) <= max { t(mut v, key, text, size, face, rgb); return }
+    let lo: u64 = 0
+    let hi = text.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        let cut = text.floor_char_boundary(mid)
+        if v.measure_text("${text[0..cut]}…", font) <= max { lo = mid } else { hi = mid }
+    }
+    let cut = text.floor_char_boundary(lo)
+    t(mut v, key, "${text[0..cut]}…", size, face, rgb)
+}
+
+priv fn fixed(w: f32, h: f32) -> ui.Box { ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } } }
+
+priv fn card_style() -> ui.Style {
+    ui.Style { bg: .Some(ink(C_CARD)), border: .Some(ink(C_LINE)), border_w: 1.0, radius: 14.0, corners: .Squircle, clip_children: true }
+}
+
+priv fn phase_rgb(p: model.Phase) -> u32 {
+    match p { .Open => C_VIOLET, .Waiting => C_LILAC, .Done => C_GREEN, .Review => C_AMBER, .Flown => C_MUTED }
+}
+
+priv fn phase_text(p: model.Phase) -> str {
+    match p { .Open => "Abierto", .Waiting => "En espera", .Done => "Hecho", .Review => "Revisar", .Flown => "Voló" }
+}
+
+pub fn draw(s: Ui, mut v: ui.View<Msg>) {
+    let l = lay(s.win.w, s.win.h)
+    let root = v.style(ui.Style { bg: .Some(ink(C_BG)) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("shell", ui.Box { h: .Fill }) { mut v =>
+            // Todo lo que no tenga su propio clic cuenta como «fuera».
+            v.on_click(Msg.Reset)
+            sidebar(s, mut v)
+            v.col("main", ui.Box { h: .Fill, pad: ui.Insets { left: GAP, right: GAP, bottom: GAP } }) { mut v =>
+                header(s, mut v)
+                v.row("body", ui.Box { h: .Fixed { pt: l.body_h }, gap: GAP }) { mut v =>
+                    v.col("mid", ui.Box { w: .Fixed { pt: l.mid_w }, h: .Fill, gap: GAP }) { mut v =>
+                        map_card(s, l, mut v)
+                        chart_card(s, l, mut v)
+                    }
+                    v.col("right", ui.Box { w: .Fixed { pt: RIGHT_W }, h: .Fill, gap: GAP }) { mut v =>
+                        kpis(s, mut v)
+                        detail_card(s, l, mut v)
+                    }
+                }
+            }
+        }
+        if s.setup || !s.connected { setup_panel(s, mut v) }
+        if !s.toast.is_empty() { toast(s, mut v) }
+    }
+    if !s.setup && s.connected {
+        v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, Msg.Sync)
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Step(1))
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Step(-1))
+    }
+}
+
+// ---------------------------------------------------------------- barra lateral
+
+priv fn sidebar(s: Ui, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(ink(C_PANEL)) })
+    v.row("side", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, style: side }) { mut v =>
+        v.col("nav", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { left: 14.0, top: 18.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+            v.row("brand", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 32.0 }, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                icon(mut v, "mark", "\u{E709}", 17.0, C_LILAC)
+                t(mut v, "name", "Rutas y Rumbos", 14.5, ui.FACE_SEMIBOLD, C_TEXT)
+            }
+            v.rect("s0", fixed(1.0, 6.0))
+            search(s, mut v)
+            v.rect("s1", fixed(1.0, 6.0))
+            nav_item(s, mut v, "next", "\u{E787}", "Próximos", s.book.totals.next, Tab.Next)
+            nav_item(s, mut v, "open", "\u{E945}", "Abiertos ahora", s.book.totals.open, Tab.Open)
+            nav_item(s, mut v, "review", "\u{E7BA}", "Por revisar", s.book.totals.review, Tab.Review)
+            nav_item(s, mut v, "done", "\u{E73E}", "Hechos", s.book.totals.done, Tab.Done)
+            nav_item(s, mut v, "all", "\u{EA37}", "Todos", s.book.totals.all, Tab.All)
+            v.row("ah", ui.Box { pad: ui.Insets { left: 8.0, top: 14.0, bottom: 4.0 } }) { mut v =>
+                t(mut v, "t", "Aerolíneas", 12.0, ui.FACE_REGULAR, C_MUTED)
+            }
+            // Las que caben sin tapar la tarjeta de abajo (35 pt por fila); la elegida siempre se ve.
+            let room = std.num.clamp((s.win.h - 548.0) / 35.0, 2.0, 8.0).to_u64()
+            let i: u64 = 0
+            for a in s.book.airlines {
+                if i < room || a.name == s.book.airline { airline_item(s, mut v, i, a) }
+                i += 1
+            }
+            v.space()
+            progress_card(s, mut v)
+        }
+        v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(C_LINE)) }) })
+    }
+}
+
+priv fn search(s: Ui, mut v: ui.View<Msg>) {
+    let f = v.style(ui.Style {
+        bg: .Some(ink(C_CARD)), border: .Some(ink(C_LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(10.0, 0.0)
+        color: .Some(ink(if s.book.query.is_empty() { C_MUTED } else { C_TEXT })), font: ui.Font { size_pt: 13.0 }
+    })
+    v.field("q", "Buscar pasajero o localizador", s.book.query, ui.FieldSpec { style: f, h: .Fixed { pt: 34.0 } }) { move x => Msg.Query(x) }
+}
+
+priv fn nav_item(s: Ui, mut v: ui.View<Msg>, key: str, glyph: str, label: str, n: u64, tab: Tab) {
+    let on = s.book.tab == tab
+    let st = v.style(ui.Style {
+        radius: 9.0, border_w: 1.0
+        bg: if on { .Some(ink(C_RAISED)) } else { .None }
+        border: .Some(if on { ink(0x2B2B31) } else { ui.Color.clear() })
+        hover_bg: .Some(ink(0x17171B))
+    })
+    v.row(key, ui.Box { h: .Fixed { pt: 36.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.on_click(Msg.Tab(tab))
+        icon(mut v, "i", glyph, 14.0, if on { C_LILAC } else { C_SOFT })
+        t(mut v, "l", label, 13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { C_TEXT } else { C_SOFT })
+        v.space()
+        if n > 0 { t(mut v, "n", "$n", 12.5, ui.FACE_REGULAR, if on { C_LILAC } else { C_MUTED }) }
+    }
+}
+
+priv fn airline_item(s: Ui, mut v: ui.View<Msg>, i: u64, a: AirlineCount) {
+    let on = s.book.airline == a.name
+    let st = v.style(ui.Style { radius: 8.0, bg: if on { .Some(ink(C_RAISED)) } else { .None }, hover_bg: .Some(ink(0x17171B)) })
+    v.row_at("air", i, ui.Box { h: .Fixed { pt: 31.0 }, gap: 11.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.on_click(Msg.Airline(a.name.clone()))
+        dot(mut v, "d", if on { C_VIOLET } else { 0x55555E }, 6.0)
+        t(mut v, "l", title_case(a.name), 13.0, ui.FACE_REGULAR, if on { C_TEXT } else { C_SOFT })
+        v.space()
+        t(mut v, "n", "${a.n}", 12.5, ui.FACE_REGULAR, C_MUTED)
+    }
+}
+
+priv fn dot(mut v: ui.View<Msg>, key: str, rgb: u32, d: f32) {
+    let st = v.style(ui.Style { bg: .Some(ink(rgb)), radius: d * 0.5 })
+    v.rect(key, ui.Box { style: st, ..fixed(d, d) })
+}
+
+/// Un cuadro por pasajero del rango elegido, como el panel de GPUs del diseño.
+priv fn progress_card(s: Ui, mut v: ui.View<Msg>) {
+    let tot = s.book.totals
+    let st = v.style(card_style())
+    v.col("prog", ui.Box { gap: 8.0, pad: ui.Insets.all(14.0), style: st }) { mut v =>
+        v.row("h", ui.Box { align: .Center }) { mut v =>
+            t(mut v, "a", "Pasajeros listos", 12.0, ui.FACE_REGULAR, C_SOFT)
+            v.space()
+            t(mut v, "b", range_label(s.book.range), 12.0, ui.FACE_REGULAR, C_MUTED)
+        }
+        v.row("n", ui.Box { align: .End, gap: 5.0 }) { mut v =>
+            t(mut v, "a", "${tot.range_done_pax}", 20.0, ui.FACE_SEMIBOLD, C_TEXT)
+            t(mut v, "b", "/ ${tot.range_pax}", 13.0, ui.FACE_REGULAR, C_MUTED)
+        }
+        let cells = std.num.min(tot.range_pax, 60)
+        let lit = if tot.range_pax <= 60 { tot.range_done_pax } else { tot.range_done_pax * 60 / tot.range_pax }
+        v.col("grid", ui.Box { gap: 4.4 }) { mut v =>
+            for r in 0..(cells + 11) / 12 {
+                v.row_at("r", r, ui.Box { gap: 4.4 }) { mut v =>
+                    for k in 0..12u64 {
+                        let i = r * 12 + k
+                        if i >= cells { break }
+                        let sq = v.style(ui.Style { bg: .Some(ink(if i < lit { C_VIOLET } else { 0x26262C })), radius: 3.5 })
+                        v.stack_ix(k, ui.Box { style: sq, ..fixed(12.0, 12.0) }) { mut _v => }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn range_label(r: Range) -> str {
+    match r { .Day => "24 h", .Week => "7 días", .Month => "30 días", .All => "Todo" }
+}
+
+// ---------------------------------------------------------------- cabecera
+
+priv fn header(s: Ui, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, gap: 10.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+        t(mut v, "a", "Check-in  /", 14.5, ui.FACE_REGULAR, C_MUTED)
+        t(mut v, "b", tab_title(s.book), 14.5, ui.FACE_SEMIBOLD, C_TEXT)
+        let pill = v.style(ui.Style { border: .Some(ink(C_LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(9.0, 5.0) })
+        v.row("live", ui.Box { w: .Hug, gap: 7.0, align: .Center, style: pill }) { mut v =>
+            let (rgb, text) = sync_text(s)
+            dot(mut v, "d", rgb, 6.0)
+            t(mut v, "l", text, 12.0, ui.FACE_REGULAR, C_TEXT)
+        }
+        t_fit(mut v, "u", updated_text(s), 12.0, ui.FACE_REGULAR, C_MUTED, std.num.max(s.win.w - SIDE_W - 640.0, 120.0))
+        v.space()
+        segments(mut v, "range", s.book.range)
+        round_button(mut v, "sync", "\u{E72C}", Msg.Sync)
+        round_button(mut v, "gear", "\u{E713}", Msg.Setup(true))
+        solid_button(mut v, "cal", if s.book.sel is .Some { "Ver en calendario" } else { "Abrir calendario" }, true, Msg.OpenEvent)
+    }
+}
+
+priv fn tab_title(b: Book) -> str {
+    if b.day is .Some(d) { return day_text(d * 1440) }
+    if !b.query.trim().is_empty() { return "Búsqueda" }
+    match b.tab { .Next => "Próximos", .Open => "Abiertos ahora", .Review => "Por revisar", .Done => "Hechos", .All => "Todos" }
+}
+
+priv fn sync_text(s: Ui) -> (u32, str) {
+    if !s.sample.is_empty() { return (C_AMBER, s.sample.clone()) }
+    if !s.connected { return (C_MUTED, "Sin conectar") }
+    match s.sync {
+        .Loading => (C_LILAC, "Actualizando")
+        .Failed => (C_AMBER, "Sin actualizar")
+        .Idle => (C_GREEN, "En vivo")
+    }
+}
+
+priv fn updated_text(s: Ui) -> str {
+    if !s.connected || !s.sample.is_empty() { return "" }
+    let ago = s.book.now_co - s.synced_co
+    let age = if s.synced_co == 0 { "" } else if ago < 1 { "ahora" } else { "hace ${span_text(ago)}" }
+    if s.sync is .Failed { return if age.is_empty() { s.sync_error.clone() } else { "${s.sync_error} · datos de $age" } }
+    if age.is_empty() { "" } else { "Actualizado $age" }
+}
+
+priv fn segments(mut v: ui.View<Msg>, key: str, cur: Range) {
+    let shell = v.style(ui.Style { bg: .Some(ink(C_PANEL)), border: .Some(ink(C_LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(3.0) })
+    v.row(key, ui.Box { w: .Hug, style: shell }) { mut v =>
+        seg(mut v, "d", "24 h", cur, Range.Day)
+        seg(mut v, "w", "7 d", cur, Range.Week)
+        seg(mut v, "m", "30 d", cur, Range.Month)
+        seg(mut v, "a", "Todo", cur, Range.All)
+    }
+}
+
+priv fn seg(mut v: ui.View<Msg>, key: str, label: str, cur: Range, r: Range) {
+    let on = cur == r
+    let st = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(11.0, 5.0), bg: if on { .Some(ink(0x232328)) } else { .None }, hover_bg: .Some(ink(0x1C1C21)) })
+    v.row(key, ui.Box { w: .Hug, style: st }) { mut v =>
+        v.on_click(Msg.Range(r))
+        t(mut v, "l", label, 12.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { C_TEXT } else { C_SOFT })
+    }
+}
+
+priv fn round_button(mut v: ui.View<Msg>, key: str, glyph: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 9.0, hover_bg: .Some(ink(C_RAISED)), pressed_bg: .Some(ink(0x26262C)) })
+    v.row(key, ui.Box { align: .Center, justify: .Center, style: st, ..fixed(34.0, 34.0) }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "i", glyph, 14.0, C_SOFT)
+    }
+}
+
+priv fn solid_button(mut v: ui.View<Msg>, key: str, label: str, light: bool, move msg: Msg) {
+    let base = if light { C_TEXT } else { 0x7563EE }
+    let st = v.style(ui.Style {
+        radius: 9.0, pad: ui.Insets.xy(14.0, 8.0), bg: .Some(ink(base))
+        hover_bg: .Some(ink(if light { 0xFFFFFF } else { 0x8574F5 })), pressed_bg: .Some(ink(if light { 0xD0D0D6 } else { 0x6452DC }))
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        t(mut v, "l", label, 13.0, ui.FACE_SEMIBOLD, if light { 0x111114 } else { 0xFFFFFF })
+    }
+}
+
+// ---------------------------------------------------------------- mapa
+
+priv fn pt(p: geo.P) -> ui.canvas.Pt { ui.canvas.Pt.new(p.x, p.y) }
+
+priv fn map_card(s: Ui, l: Lay, mut v: ui.View<Msg>) {
+    let size = ui.Size { w: l.mid_w, h: l.map_h }
+    let dragging = s.drag.is_some()
+    v.stack("map", ui.Box { style: v.style(card_style()), ..fixed(l.mid_w, l.map_h) }) { mut v =>
+        if !s.img.is_none() { v.image("dots", size, s.img) }
+        v.canvas_static("cold", size) { mut c => cold_routes(s, size, mut c) }
+        v.canvas("hot", size) { mut c, _ => hot_routes(s, size, mut c) }
+        labels(s, size, mut v)
+        v.row("top", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets { left: 16.0, top: 14.0, right: 14.0 } }) { mut v =>
+            badge_icon(mut v, "i", "\u{E707}")
+            t(mut v, "a", "Mapa de rutas", 14.5, ui.FACE_SEMIBOLD, C_TEXT)
+            t(mut v, "b", map_subtitle(s), 13.0, ui.FACE_REGULAR, C_MUTED)
+        }
+        v.col("zoom", ui.Box { h: .Fill, justify: .End, align: .End, pad: ui.Insets { right: 14.0, bottom: 14.0 } }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(veil(C_CARD, 0.92)), border: .Some(ink(C_LINE)), border_w: 1.0, radius: 9.0, clip_children: true })
+            v.col("box", ui.Box { w: .Hug, style: st }) { mut v =>
+                round_button(mut v, "in", "\u{E710}", Msg.Zoom(1.4))
+                round_button(mut v, "out", "\u{E738}", Msg.Zoom(0.714))
+                round_button(mut v, "fit", "\u{E9A6}", Msg.Fit)
+            }
+        }
+        v.col("legend", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 16.0, bottom: 14.0 } }) { mut v =>
+            v.row("r", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let picked = s.book.sel is .Some
+                if picked {
+                    v.rect("k1", ui.Box { style: v.style(ui.Style { bg: .Some(ink(C_LILAC)), radius: 1.0 }), ..fixed(16.0, 2.0) })
+                    t(mut v, "l1", "Ruta seleccionada", 12.0, ui.FACE_REGULAR, C_SOFT)
+                    v.rect("g", fixed(6.0, 1.0))
+                }
+                v.rect("k2", ui.Box { style: v.style(ui.Style { bg: .Some(ink(0x6A6A74)), radius: 1.0 }), ..fixed(16.0, 2.0) })
+                t(mut v, "l2", if picked { "Otras rutas del filtro" } else { "Rutas del filtro" }, 12.0, ui.FACE_REGULAR, C_SOFT)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(Msg.MapDown { x: e.x, y: e.y }) } else { .Pass }
+            .Move => {
+                if dragging { return .Send(Msg.MapMove { x: e.x, y: e.y }) }
+                // Solo hay mensaje, y por tanto repintado, cuando cambia la ruta bajo el ratón.
+                let near = line_at(s, size, e.x, e.y)
+                if near == s.hover_line { .Pass } else { .Send(Msg.HoverLine(near)) }
+            }
+            .Leave => if s.hover_line == NO_LINE { .Pass } else { .Send(Msg.HoverLine(NO_LINE)) }
+            .Up { button } => if button is .Left { .Send(Msg.MapUp) } else { .Pass }
+            .Cancel => .Send(Msg.MapCancel)
+            .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(Msg.MapWheel { x: e.x, y: e.y, dy }) }
+            _ => .Pass
+        }
+    }
+}
+
+/// La ruta bajo el ratón, si no la elegida, y si no cuántos trayectos hay en el mapa.
+priv fn map_subtitle(s: Ui) -> str {
+    let n = s.book.shown.len()
+    if n == 0 { return "Sin trayectos en este filtro" }
+    if leg_of(s, s.hover_line) is .Some(l) { return leg_summary(s, l) }
+    if s.book.leg is .Some(l) { return leg_summary(s, l) }
+    let all = plural(n, "trayecto", "trayectos")
+    if lay(s.win.w, s.win.h).mid_w >= 560.0 { "$all · pulsa una ruta para ver quién viaja en ella" } else { all }
+}
+
+priv fn leg_summary(s: Ui, l: Leg) -> str {
+    let (trips, pax) = s.book.count(l)
+    "${l.text()} · ${plural(trips, "trayecto", "trayectos")}, ${plural(pax, "pasajero", "pasajeros")}"
+}
+
+priv fn badge_icon(mut v: ui.View<Msg>, key: str, glyph: str) {
+    let st = v.style(ui.Style { bg: .Some(ink(C_RAISED)), border: .Some(ink(0x2B2B31)), border_w: 1.0, radius: 8.0 })
+    v.row(key, ui.Box { align: .Center, justify: .Center, style: st, ..fixed(30.0, 30.0) }) { mut v => icon(mut v, "g", glyph, 13.0, C_SOFT) }
+}
+
+priv fn stroke(mut c: ui.canvas.Ctx, r: Arc, st: ui.canvas.StrokeStyle) { c.quad_bezier(pt(r.a), pt(r.k), pt(r.b), st) }
+
+priv fn cold_routes(s: Ui, size: ui.Size, mut c: ui.canvas.Ctx) {
+    let n: u64 = 0
+    for i in 0..s.lines.len() {
+        let l = s.lines[i]
+        if l.hot || n >= MAX_COLD { continue }
+        n += 1
+        let on = i == s.hover_line
+        let st = ui.canvas.StrokeStyle { width: if on { 2.4 } else { 1.1 }, ink: if on { ink(C_LILAC) } else { veil(0x9A94B8, 0.42) }, caps: ui.CAP_ROUND }
+        stroke(mut c, trace(s, size, l), st)
+    }
+}
+
+/// La ruta elegida: resplandor ancho, trazo y núcleo claro, más un pulso que la recorre.
+priv fn hot_routes(s: Ui, size: ui.Size, mut c: ui.canvas.Ctx) {
+    let n: u64 = 0
+    for l in s.lines {
+        if !l.hot || n >= MAX_HOT { continue }
+        n += 1
+        let r = trace(s, size, l)
+        let glow = ui.canvas.StrokeStyle { width: 9.0, ink: veil(C_VIOLET, 0.13) }
+        let mid = ui.canvas.StrokeStyle { width: 3.4, ink: veil(C_VIOLET, 0.55) }
+        let core = ui.canvas.StrokeStyle { width: 1.5, ink: ink(C_PALE), caps: ui.CAP_ROUND }
+        stroke(mut c, r, glow)
+        stroke(mut c, r, mid)
+        stroke(mut c, r, core)
+        if s.pulse && s.win.focused {
+            let pulse = ui.canvas.StrokeStyle {
+                width: 3.6, ink: ink(0xFFFFFF), s1: 0.12, tail_feather_px: 34.0, caps: ui.CAP_ROUND
+                drift: ui.canvas.Drift.Slide { period_ns: 2_600_000_000 }
+            }
+            stroke(mut c, r, pulse)
+        }
+    }
+}
+
+@derive(Copy) priv struct Spot { x: f32, y: f32, w: f32 }
+
+priv fn overlaps(xs: Vec<Spot>, x: f32, y: f32, w: f32) -> bool {
+    for o in xs {
+        if x < o.x + o.w + 4.0 && o.x < x + w + 4.0 && y < o.y + 30.0 && o.y < y + 30.0 { return true }
+    }
+    false
+}
+
+priv fn off_map(p: geo.P, size: ui.Size) -> bool { p.x < 6.0 || p.y < 6.0 || p.x > size.w - 6.0 || p.y > size.h - 6.0 }
+
+/// Etiquetas de aeropuertos: primero las de la ruta elegida; las que chocan se quedan en punto.
+priv fn labels(s: Ui, size: ui.Size, mut v: ui.View<Msg>) {
+    // Los puntos van todos debajo de las etiquetas.
+    for i in 0..s.stops.len() {
+        let st = s.stops[i]
+        let p = screen(s, size, geo.P { x: st.lon, y: st.lat })
+        if off_map(p, size) { continue }
+        v.col_at("pin", i, ui.Box { w: .Hug, pad: ui.Insets { left: p.x - 5.0, top: p.y - 5.0 } }) { mut v =>
+            let ring = v.style(ui.Style { bg: .Some(ink(if st.hot { 0xFFFFFF } else { 0x9A9AA5 })), border: .Some(ink(0x0E0E12)), border_w: 3.0, radius: 5.0 })
+            v.rect("r", ui.Box { style: ring, ..fixed(10.0, 10.0) })
+        }
+    }
+    let used: Vec<Spot> = []
+    for pass in 0..2u64 {
+        for i in 0..s.stops.len() {
+            let st = s.stops[i]
+            if st.hot != (pass == 0) { continue }
+            let p = screen(s, size, geo.P { x: st.lon, y: st.lat })
+            if off_map(p, size) { continue }
+            let font = ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true }
+            let w = v.measure_text("${st.code}  ${st.pax}", font) + 20.0
+            let x = std.num.clamp(p.x - w * 0.5, 8.0, std.num.max(size.w - w - 8.0, 8.0))
+            let above = p.y - 36.0
+            let y = if above > 56.0 && !overlaps(used, x, above, w) { above } else { p.y + 10.0 }
+            if overlaps(used, x, y, w) || y > size.h - 60.0 || y < 50.0 { continue }
+            used.push(Spot { x, y, w })
+            v.col_at("tag", i, ui.Box { w: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+                let chip = v.style(ui.Style {
+                    bg: .Some(veil(0x141418, 0.94)), border: .Some(if st.hot { veil(C_VIOLET, 0.55) } else { ink(0x2B2B31) })
+                    border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(8.0, 4.0)
+                })
+                v.row("c", ui.Box { w: .Hug, gap: 6.0, style: chip }) { mut v =>
+                    t(mut v, "a", st.code, 12.0, ui.FACE_MEDIUM, if st.hot { C_TEXT } else { C_SOFT })
+                    t(mut v, "b", "${st.pax}", 12.0, ui.FACE_MEDIUM, if st.hot { C_LILAC } else { C_MUTED })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- gráfico de aperturas
+
+priv fn chart_card(s: Ui, l: Lay, mut v: ui.View<Msg>) {
+    let w = l.mid_w - 32.0
+    let plot_h = l.chart_h - 104.0
+    let days = s.book.bars.len()
+    let step = w / std.num.max(days, 1).to_f32()
+    v.col("chart", ui.Box { pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 12.0 }, style: v.style(card_style()), ..fixed(l.mid_w, l.chart_h) }) { mut v =>
+        v.row("h", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            badge_icon(mut v, "i", "\u{E787}")
+            // En ventanas estrechas no caben los dos textos: el detalle del día sustituye al título.
+            let wide = l.mid_w >= 560.0
+            let on_day = s.hover_day < days || s.book.day is .Some
+            if wide || !on_day { t(mut v, "a", "Aperturas de check-in", 14.5, ui.FACE_SEMIBOLD, C_TEXT) }
+            if wide || on_day { t(mut v, "b", hover_text(s), 13.0, ui.FACE_REGULAR, C_MUTED) }
+            v.space()
+            dot(mut v, "k1", C_VIOLET, 7.0)
+            t(mut v, "l1", "Pendientes", 12.0, ui.FACE_REGULAR, C_SOFT)
+            dot(mut v, "k2", C_PALE, 7.0)
+            t(mut v, "l2", "Hechos", 12.0, ui.FACE_REGULAR, C_SOFT)
+        }
+        v.rect("g", fixed(1.0, 12.0))
+        v.col("days", ui.Box { gap: 8.0 }) { mut v =>
+            v.stack("plot", ui.Box { h: .Fixed { pt: plot_h } }) { mut v =>
+                v.canvas_static("bars", ui.Size { w, h: plot_h }) { mut c => plot(s, plot_h, step, mut c) }
+                v.canvas_static("holes", ui.Size { w, h: plot_h }) { mut c => holes(w, plot_h, mut c) }
+            }
+            v.stack("axis", ui.Box { h: .Fixed { pt: 18.0 } }) { mut v =>
+                for i in 0..days {
+                    if i % 4 != 0 { continue }
+                    let label = if i == 0 { "Hoy" } else { axis_day(s.book.now_co + i.to_i64() * 1440) }
+                    v.col_at("d", i, ui.Box { w: .Hug, pad: ui.Insets { left: i.to_f32() * step + 2.0 } }) { mut v =>
+                        t(mut v, "l", label, 12.0, ui.FACE_REGULAR, if i == 0 { C_LILAC } else { C_MUTED })
+                    }
+                }
+            }
+        }
+        // La fecha escrita bajo la barra también se puede pulsar.
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave).with(.Down)) { move e =>
+            let d = if e.x > 0.0 && step > 0.0 { (e.x / step).to_u64() } else { 0 }
+            let day = if d < days { d } else { NO_DAY }
+            match e.kind {
+                .Down { button, .. } => if button is .Left { .Send(Msg.PickDay(day)) } else { .Pass }
+                .Move => if day == s.hover_day { .Pass } else { .Send(Msg.HoverDay(day)) }
+                .Leave => .Send(Msg.HoverDay(NO_DAY))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn axis_day(m: i64) -> str {
+    let c = model.civil_from_minutes(m)
+    "${c.d} ${month_name(c.m)}"
+}
+
+priv fn hover_text(s: Ui) -> str {
+    // El día bajo el ratón y, si no hay, el elegido.
+    let i = if s.hover_day < s.book.bars.len() { s.hover_day } else { s.day_index() }
+    if i >= s.book.bars.len() { return "próximos ${TIMELINE_DAYS} días" }
+    let b = s.book.bars[i]
+    let day = day_text(s.book.now_co + i.to_i64() * 1440)
+    if b.trips == 0 { return "$day: ninguna" }
+    "$day: ${plural(b.trips, "trayecto", "trayectos")}, ${plural(b.pax, "pasajero", "pasajeros")}"
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// Tres columnas de puntos por día. Cada fila de puntos es un pasajero mientras quepan.
+priv fn plot(s: Ui, h: f32, step: f32, mut c: ui.canvas.Ctx) {
+    let pitch = DOT_PITCH
+    let rows = (h / pitch).to_u64()
+    let top: u64 = 1
+    for b in s.book.bars { if b.pax > top { top = b.pax } }
+    let picked = s.day_index()
+    let cols: u64 = if step >= 18.0 { 3 } else { 2 }
+    let i: u64 = 0
+    for b in s.book.bars {
+        let lit = if top <= rows { b.pax } else { (b.pax * rows + top - 1) / top }
+        let done = if b.pax == 0 { 0 } else { lit * b.done / b.pax }
+        let on = i == picked
+        let hot = on || i == s.hover_day
+        // Con un día elegido, los demás se atenúan.
+        let a: f32 = if hot || picked == NO_DAY { 1.0 } else { 0.35 }
+        for k in 0..cols {
+            let x = i.to_f32() * step + 4.0 + k.to_f32() * pitch
+            column(mut c, x, h, 0, rows, pitch, if hot { veil(0xFFFFFF, 0.20) } else { veil(0xFFFFFF, 0.075) })
+            if done > 0 { column(mut c, x, h, 0, done, pitch, veil(C_PALE, a)) }
+            if lit > done { column(mut c, x, h, done, lit, pitch, veil(if hot { C_LILAC } else { C_VIOLET }, a)) }
+        }
+        i += 1
+    }
+}
+
+const DOT_PITCH: f32 = 5.0
+
+/// Líneas del color de la tarjeta que cortan las barras en puntos: ~30 trazos en vez de miles de
+/// puntos. El renderizador de Windows aún no dibuja `dash_period`.
+priv fn holes(w: f32, h: f32, mut c: ui.canvas.Ctx) {
+    let y = h - DOT_PITCH + 1.0
+    while y > 0.0 {
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 2.0, ink: ink(C_CARD) })
+        y -= DOT_PITCH
+    }
+}
+
+priv fn column(mut c: ui.canvas.Ctx, x: f32, h: f32, from: u64, to: u64, pitch: f32, color: ui.Color) {
+    let y0 = h - from.to_f32() * pitch
+    let y1 = h - to.to_f32() * pitch
+    let st = ui.canvas.StrokeStyle { width: 3.0, ink: color }
+    c.line(ui.canvas.Pt.new(x, y0), ui.canvas.Pt.new(x, y1), st)
+}
+
+// ---------------------------------------------------------------- indicadores
+
+priv fn kpis(s: Ui, mut v: ui.View<Msg>) {
+    let tot = s.book.totals
+    v.col("kpi", ui.Box { h: .Fixed { pt: 196.0 }, style: v.style(card_style()) }) { mut v =>
+        v.row("a", ui.Box { h: .Fill }) { mut v =>
+            kpi(s, mut v, "1", "Abren en 24 h", "${tot.day}", next_open(s), 0)
+            vline(mut v)
+            kpi(s, mut v, "2", "Abiertos ahora", "${tot.open}", plural(tot.open_pax, "pasajero", "pasajeros"), 1)
+        }
+        v.rect("hl", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(ink(C_LINE)) }) })
+        v.row("b", ui.Box { h: .Fill }) { mut v =>
+            kpi(s, mut v, "3", "Pasajeros · ${range_label(s.book.range)}", "${tot.range_pax}", "en ${plural(tot.range_trips, "trayecto", "trayectos")}", 0)
+            vline(mut v)
+            kpi(s, mut v, "4", "Por revisar", "${tot.review}", if tot.review == 0 { "todo en orden" } else { "requieren atención" }, 2)
+        }
+    }
+}
+
+priv fn vline(mut v: ui.View<Msg>) {
+    v.rect("vl", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(C_LINE)) }) })
+}
+
+priv fn kpi(s: Ui, mut v: ui.View<Msg>, key: str, label: str, value: str, sub: str, kind: u64) {
+    let tone = if value == "0" { C_TEXT } else if kind == 1 { C_LILAC } else if kind == 2 { C_AMBER } else { C_TEXT }
+    v.col(key, ui.Box { h: .Fill, gap: 3.0, justify: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        t(mut v, "l", label, 12.5, ui.FACE_REGULAR, C_SOFT)
+        t(mut v, "v", value, 25.0, ui.FACE_SEMIBOLD, tone)
+        v.row("f", ui.Box { align: .End }) { mut v =>
+            t(mut v, "s", sub, 12.0, ui.FACE_REGULAR, C_MUTED)
+            v.space()
+            if kind == 0 { spark(s, mut v) }
+        }
+    }
+}
+
+/// Pasajeros de los próximos 12 días, en miniatura.
+priv fn spark(s: Ui, mut v: ui.View<Msg>) {
+    v.canvas_static("sp", ui.Size { w: 48.0, h: 16.0 }) { mut c =>
+        let n = std.num.min(s.book.bars.len(), 12)
+        let top: u64 = 1
+        for i in 0..n { if s.book.bars[i].pax > top { top = s.book.bars[i].pax } }
+        for i in 0..n {
+            let hgt = 2.0 + 14.0 * s.book.bars[i].pax.to_f32() / top.to_f32()
+            let x = i.to_f32() * 4.0 + 1.0
+            c.line(ui.canvas.Pt.new(x, 16.0), ui.canvas.Pt.new(x, 16.0 - hgt), ui.canvas.StrokeStyle { width: 2.0, ink: ink(if s.book.bars[i].pax > 0 { C_LILAC } else { 0x3A3A42 }) })
+        }
+    }
+}
+
+priv fn next_open(s: Ui) -> str {
+    let best = std.i64.MAX
+    for x in s.book.trips { if (s.book.airline.is_empty() || x.airline == s.book.airline) && x.phase(s.book.now_co) is .Waiting && x.opens_co < best { best = x.opens_co } }
+    if best == std.i64.MAX { "nada pendiente" } else { "próximo en ${span_text(best - s.book.now_co)}" }
+}
+
+// ---------------------------------------------------------------- detalle y lista
+
+priv fn detail_card(s: Ui, l: Lay, mut v: ui.View<Msg>) {
+    v.col("detail", ui.Box { h: .Fill, style: v.style(card_style()) }) { mut v =>
+        if s.book.sel is .Some(ix) && ix < s.book.trips.len() { detail(s, s.book.trips[ix], mut v) }
+        trip_table(s, mut v)
+        if s.book.sel is .Some(ix) && ix < s.book.trips.len() { call_to_action(s, s.book.trips[ix], mut v) }
+    }
+}
+
+priv fn detail(s: Ui, x: model.Trip, mut v: ui.View<Msg>) {
+    let now = s.book.now_co
+    let p = x.phase(now)
+    v.col("top", ui.Box { gap: 10.0, pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+        // La ficha es del pasajero elegido: pulsarla no lo suelta.
+        v.on_click(Msg.Stay)
+        v.row("h", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            badge_icon(mut v, "i", "\u{E709}")
+            t(mut v, "a", title_case(x.airline), 14.5, ui.FACE_SEMIBOLD, C_TEXT)
+            t_fit(mut v, "b", "${dir_text(x.dir)}${route_text(x)}", 13.0, ui.FACE_REGULAR, C_MUTED, 190.0)
+            v.space()
+            dot(mut v, "d", phase_rgb(p), 6.0)
+            t(mut v, "c", phase_text(p), 12.5, ui.FACE_REGULAR, phase_rgb(p))
+        }
+        v.row("m", ui.Box { gap: 14.0 }) { mut v =>
+            v.col("l", ui.Box { w: .Fixed { pt: 196.0 }, gap: 8.0 }) { mut v =>
+                let (big, small) = countdown(x, p, now)
+                v.col("n", ui.Box { gap: 1.0 }) { mut v =>
+                    t(mut v, "a", big, 25.0, ui.FACE_SEMIBOLD, C_TEXT)
+                    t(mut v, "b", small, 12.5, ui.FACE_REGULAR, C_SOFT)
+                }
+                facts(x, mut v)
+            }
+            v.col("r", ui.Box { gap: 5.0 }) { mut v =>
+                t(mut v, "h", plural(x.pax_count(), "pasajero", "pasajeros"), 12.5, ui.FACE_REGULAR, C_MUTED)
+                let i: u64 = 0
+                for name in x.pax {
+                    if i < 7 {
+                        v.row_at("p", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.rect("s", ui.Box { style: v.style(ui.Style { bg: .Some(ink(phase_rgb(p))), radius: 2.5 }), ..fixed(9.0, 9.0) })
+                            t_fit(mut v, "n", person(name), 12.5, ui.FACE_REGULAR, C_TEXT, 158.0)
+                        }
+                    }
+                    i += 1
+                }
+                if x.pax.is_empty() { t_fit(mut v, "o", person(x.holder), 12.5, ui.FACE_REGULAR, C_TEXT, 170.0) }
+                if i > 7 { t(mut v, "more", "y ${i - 7} más", 12.0, ui.FACE_REGULAR, C_MUTED) }
+            }
+        }
+        let i: u64 = 0
+        for g in x.legs {
+            if i < 4 {
+                v.row_at("leg", i, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.row("f", ui.Box { w: .Fixed { pt: 62.0 } }) { mut v => t(mut v, "t", if g.flight.is_empty() { "—" } else { g.flight.clone() }, 12.5, ui.FACE_MEDIUM, C_LILAC) }
+                    t(mut v, "r", "${g.from} → ${g.to}", 12.5, ui.FACE_REGULAR, C_TEXT)
+                    v.space()
+                    t(mut v, "w", local_text(g), 12.5, ui.FACE_REGULAR, C_SOFT)
+                }
+            }
+            i += 1
+        }
+        if !x.note.is_empty() {
+            v.row("note", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                icon(mut v, "i", "\u{E946}", 12.0, C_AMBER)
+                t_fit(mut v, "t", x.note.replace("\n", " "), 12.0, ui.FACE_REGULAR, C_SOFT, 362.0)
+            }
+        }
+    }
+}
+
+priv fn dir_text(d: model.Dir) -> str { match d { .Ida => "Ida · ", .Regreso => "Regreso · ", .Otro => "" } }
+
+/// La hora que ve el pasajero en su aeropuerto; se añade la de Colombia si es distinta.
+priv fn local_text(g: model.Leg) -> str {
+    if g.depart == 0 { return "hora por confirmar" }
+    if g.depart_co != 0 && g.depart_co != g.depart { return "${when_text(g.depart)} (${clock(g.depart_co)} COL)" }
+    when_text(g.depart)
+}
+
+priv fn countdown(x: model.Trip, p: model.Phase, now: i64) -> (str, str) {
+    if p is .Review && now < x.opens_co { return (span_text(x.opens_co - now), "para que abra el check-in") }
+    match p {
+        .Waiting => (span_text(x.opens_co - now), "para que abra el check-in")
+        .Done => if x.departs_co == 0 { ("Hecho", "salida por confirmar") } else { (span_text(x.departs_co - now), "para que salga el vuelo") }
+        .Flown => ("Voló", when_text(x.departs_co))
+        _ => if x.departs_co == 0 { ("Abierto", "salida por confirmar") } else { (span_text(x.departs_co - now), "para que salga el vuelo") }
+    }
+}
+
+priv fn facts(x: model.Trip, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ink(0x0D0D10)), border: .Some(ink(C_LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(11.0, 8.0) })
+    v.col("facts", ui.Box { gap: 6.0, style: st }) { mut v =>
+        let hover = v.style(ui.Style { hover_bg: .Some(ink(C_RAISED)), radius: 5.0 })
+        v.row("loc", ui.Box { align: .Center, gap: 6.0, style: hover }) { mut v =>
+            v.on_click(Msg.CopyLocator)
+            t(mut v, "k", "Localizador", 12.0, ui.FACE_REGULAR, C_MUTED)
+            v.space()
+            t(mut v, "v", if x.locator.is_empty() { "sin dato" } else { x.locator.clone() }, 12.5, ui.FACE_SEMIBOLD, C_LILAC)
+            icon(mut v, "c", "\u{E8C8}", 11.0, C_MUTED)
+        }
+        fact(mut v, "o", "Abre", when_text(x.opens_co))
+        fact(mut v, "s", "Sale (COL)", when_text(x.departs_co))
+        if !x.source.is_empty() { fact(mut v, "f", "Origen", x.source) }
+    }
+}
+
+priv fn fact(mut v: ui.View<Msg>, key: str, k: str, val: str) {
+    v.row(key, ui.Box { align: .Center }) { mut v =>
+        t(mut v, "k", k, 12.0, ui.FACE_REGULAR, C_MUTED)
+        v.space()
+        t(mut v, "v", val, 12.0, ui.FACE_REGULAR, C_TEXT)
+    }
+}
+
+const W_ROUTE: f32 = 106.0
+const W_WHEN: f32 = 84.0
+const W_STATE: f32 = 68.0
+
+priv fn trip_table(s: Ui, mut v: ui.View<Msg>) {
+    v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(ink(C_LINE)) }) })
+    v.row("cols", ui.Box { align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        if s.book.leg is .Some(l) { chip(l.text(), Msg.LegClear, mut v) }
+        else if s.book.day is .Some(d) { chip(day_text(d * 1440), Msg.DayClear, mut v) }
+        else { t(mut v, "a", "Pasajero", 12.0, ui.FACE_REGULAR, C_MUTED) }
+        v.space()
+        v.row("b", ui.Box { w: .Fixed { pt: W_ROUTE } }) { mut v => t(mut v, "t", "Ruta", 12.0, ui.FACE_REGULAR, C_MUTED) }
+        v.row("c", ui.Box { w: .Fixed { pt: W_WHEN } }) { mut v => t(mut v, "t", "Abre", 12.0, ui.FACE_REGULAR, C_MUTED) }
+        v.row("d", ui.Box { w: .Fixed { pt: W_STATE }, justify: .End }) { mut v => t(mut v, "t", "Estado", 12.0, ui.FACE_REGULAR, C_MUTED) }
+    }
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        if s.book.listed.is_empty() {
+            v.row("none", ui.Box { pad: ui.Insets.xy(16.0, 18.0) }) { mut v =>
+                t(mut v, "t", if s.connected { "No hay trayectos con este filtro." } else { "Conecta tu calendario para ver los check-ins." }, 13.0, ui.FACE_REGULAR, C_MUTED)
+            }
+        }
+        for ix in s.book.listed { trip_row(s, ix, s.book.trips[ix], mut v) }
+    }
+}
+
+/// Ruta o fecha elegida, con su ✕. Ocupa el sitio del título de la columna, así el listado no pierde filas.
+priv fn chip(text: str, move clear: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(veil(C_VIOLET, 0.20)), hover_bg: .Some(veil(C_VIOLET, 0.36)), border: .Some(veil(C_VIOLET, 0.55)), border_w: 1.0, radius: 7.0
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+    v.row("chip", ui.Box { w: .Hug, align: .Center, gap: 7.0, style: st }) { mut v =>
+        v.on_click(move clear)
+        t(mut v, "t", text, 12.0, ui.FACE_MEDIUM, C_TEXT)
+        icon(mut v, "x", "\u{E711}", 9.0, C_LILAC)
+    }
+}
+
+priv fn trip_row(s: Ui, ix: u64, x: model.Trip, mut v: ui.View<Msg>) {
+    let on = s.book.sel == Option.Some(ix)
+    let p = x.phase(s.book.now_co)
+    let st = v.style(ui.Style { bg: if on { .Some(ink(C_RAISED)) } else { .None }, hover_bg: .Some(ink(0x16161A)) })
+    v.row_ix(ix, ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+        v.on_click(Msg.Pick(x.uid.clone()))
+        v.rect("sq", ui.Box { style: v.style(ui.Style { bg: .Some(ink(phase_rgb(p))), radius: 2.5 }), ..fixed(9.0, 9.0) })
+        v.rect("g", fixed(9.0, 1.0))
+        v.col("n", ui.Box { w: .Fixed { pt: RIGHT_W - 34.0 - 18.0 - W_ROUTE - W_WHEN - W_STATE }, gap: 1.0 }) { mut v =>
+            t_fit(mut v, "a", person(x.holder), 13.0, ui.FACE_MEDIUM, C_TEXT, 106.0)
+            t_fit(mut v, "b", "${title_case(x.airline)}${if x.extra > 0 { " +${x.extra}" } else { "" }}", 11.5, ui.FACE_REGULAR, C_MUTED, 106.0)
+        }
+        v.space()
+        v.col("r", ui.Box { w: .Fixed { pt: W_ROUTE }, gap: 1.0 }) { mut v =>
+            t_fit(mut v, "a", ends_text(x), 12.5, ui.FACE_REGULAR, C_SOFT, W_ROUTE - 6.0)
+            t_fit(mut v, "b", x.locator, 11.5, ui.FACE_REGULAR, C_MUTED, W_ROUTE - 6.0)
+        }
+        v.col("w", ui.Box { w: .Fixed { pt: W_WHEN }, gap: 1.0 }) { mut v =>
+            t(mut v, "a", day_text(x.opens_co), 12.5, ui.FACE_REGULAR, C_SOFT)
+            t(mut v, "b", clock(x.opens_co), 11.5, ui.FACE_REGULAR, C_MUTED)
+        }
+        v.row("s", ui.Box { w: .Fixed { pt: W_STATE }, justify: .End }) { mut v =>
+            t(mut v, "a", phase_text(p), 12.5, ui.FACE_REGULAR, phase_rgb(p))
+        }
+    }
+}
+
+priv fn ends_text(x: model.Trip) -> str {
+    let n = x.route.len()
+    if n < 2 { return route_text(x) }
+    "${x.route[0]} → ${x.route[n - 1]}"
+}
+
+priv fn call_to_action(s: Ui, x: model.Trip, mut v: ui.View<Msg>) {
+    let p = x.phase(s.book.now_co)
+    v.row("wrap", ui.Box { pad: ui.Insets.all(12.0) }) { mut v =>
+        v.on_click(Msg.Stay)
+        let st = v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: ink(0x1B1A24), to: ink(0x2A2350) }), border: .Some(veil(C_VIOLET, 0.45)), border_w: 1.0, radius: 11.0
+            pad: ui.Insets.xy(14.0, 11.0)
+        })
+        v.row("cta", ui.Box { align: .Center, style: st }) { mut v =>
+            v.col("t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                t_fit(mut v, "a", person(x.holder), 13.5, ui.FACE_SEMIBOLD, C_TEXT, 200.0)
+                t_fit(mut v, "b", cta_text(x, p, s.book.now_co), 12.0, ui.FACE_REGULAR, C_SOFT, 200.0)
+            }
+            v.space()
+            solid_button(mut v, "go", if s.book.now_co >= x.opens_co && p is .Open | .Review { "Hacer check-in" } else { "Abrir aerolínea" }, false, Msg.OpenCheckin)
+        }
+    }
+}
+
+priv fn cta_text(x: model.Trip, p: model.Phase, now: i64) -> str {
+    match p {
+        .Open => "Check-in abierto · ${x.locator}"
+        .Review => "Por revisar · ${x.locator}"
+        .Waiting => "Abre en ${span_text(x.opens_co - now)} · ${x.locator}"
+        .Done => "Check-in hecho · ${x.locator}"
+        .Flown => x.locator.clone()
+    }
+}
+
+// ---------------------------------------------------------------- conexión y avisos
+
+priv fn setup_panel(s: Ui, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(veil(0x000000, 0.62)), overlay: true })
+    v.col("setup", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ink(0x141418)), border: .Some(ink(0x2E2E35)), border_w: 1.0, radius: 16.0, corners: .Squircle, pad: ui.Insets.all(26.0) })
+        v.col("box", ui.Box { w: .Fixed { pt: 560.0 }, gap: 12.0, style: st }) { mut v =>
+            t(mut v, "a", "Conecta tu Google Calendar", 19.0, ui.FACE_SEMIBOLD, C_TEXT)
+            t(mut v, "b", "La app solo lee los eventos «Check-in». No puede cambiar nada en tu calendario.", 13.0, ui.FACE_REGULAR, C_SOFT)
+            t(mut v, "c", "1.  Abre la configuración de Google Calendar y elige tu calendario a la izquierda.", 13.0, ui.FACE_REGULAR, C_SOFT)
+            t(mut v, "d", "2.  En «Integrar el calendario», copia la «Dirección secreta en formato iCal».", 13.0, ui.FACE_REGULAR, C_SOFT)
+            t(mut v, "e", "3.  Pégala aquí. Se guarda cifrada en este equipo; no la compartas con nadie.", 13.0, ui.FACE_REGULAR, C_SOFT)
+            let f = v.style(ui.Style {
+                bg: .Some(ink(C_PANEL)), border: .Some(ink(0x34343C)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(12.0, 0.0)
+                color: .Some(ink(if s.setup_url.is_empty() { C_MUTED } else { C_TEXT })), font: ui.Font { size_pt: 13.0 }
+            })
+            v.field("url", "https://calendar.google.com/calendar/ical/…/basic.ics", s.setup_url, ui.FieldSpec { style: f, h: .Fixed { pt: 40.0 } }) { move x => Msg.SetupUrl(x) }
+            if !s.setup_error.is_empty() { t(mut v, "err", s.setup_error, 12.5, ui.FACE_REGULAR, C_AMBER) }
+            v.row("btn", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                solid_button(mut v, "g", "Abrir configuración", true, Msg.OpenGoogle)
+                if s.connected { solid_button(mut v, "x", "Desconectar", true, Msg.SetupForget) }
+                v.space()
+                if s.connected { solid_button(mut v, "c", "Cerrar", true, Msg.Setup(false)) }
+                solid_button(mut v, "ok", "Conectar", false, Msg.SetupSave)
+            }
+        }
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SetupSave)
+}
+
+priv fn toast(s: Ui, mut v: ui.View<Msg>) {
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 26.0 } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ink(0x1E1E24)), border: .Some(ink(0x34343C)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(16.0, 10.0), fade_enter: true, fade_exit: true })
+        v.row("b", ui.Box { w: .Hug, style: st }) { mut v => t(mut v, "t", s.toast, 13.0, ui.FACE_REGULAR, C_TEXT) }
+    }
+}

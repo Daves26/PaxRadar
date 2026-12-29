@@ -1,0 +1,304 @@
+/// Arranque y bucle principal. La red, el disco y el análisis del calendario van en un hilo aparte;
+/// el hilo de la ventana solo recibe el resultado ya preparado.
+namespace app
+
+const SYNC_EVERY_MIN: i64 = 5
+
+/// Lo que devuelve el hilo de trabajo.
+pub enum Job {
+    Cached { feed: feed.Feed, saved_co: i64 }
+    Fresh { feed: feed.Feed }
+    Failed { text: str }
+    /// La dirección nueva no se pudo guardar.
+    Unsaved
+    /// No se pudieron borrar los datos guardados.
+    Unwiped
+    Nothing
+}
+
+/// `epoch` cambia al conectar o desconectar: así se descarta lo que llegue tarde de otro calendario.
+priv struct Reply { epoch: u64, job: Job }
+
+/// Lo que la ventana le encarga al hilo de trabajo. Todo lo que toca el disco pasa por aquí y en
+/// orden, así que una descarga a medias nunca se cruza con una desconexión.
+priv enum Ask {
+    Cache { epoch: u64 }
+    Download { epoch: u64 }
+    Connect { epoch: u64, url: str }
+    Forget { epoch: u64 }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, win.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let s = Ui {}
+        s.book.now_co = win.now_co()
+        let live = true
+        let file = ""
+        for i in 0..args.len() {
+            if args[i] == "--demo" { live = false }
+            if args[i] == "--ics" && i + 1 < args.len() { live = false; file = args[i + 1].clone() }
+        }
+        if !live {
+            s.connected = true
+            s.synced_co = s.book.now_co
+            s.sample = if file.is_empty() { "Demo" } else { "Archivo" }
+            s.book.trips = if file.is_empty() { demo_trips(s.book.now_co) } else { feed.parse((std.sys.Fs.read(file) ?? []).view_of()).trips }
+            s.refresh()
+        }
+        run(mut s, live)
+    }
+}
+
+priv fn run(mut s: Ui, live: bool) -> u8 needs { ui.WindowHost, win.Sys, std.tasks.Tasks } {
+    if live {
+        let url = win.load_url() ?? ""
+        s.connected = !url.is_empty()
+        s.calendar = calendar_of(url)
+        s.refresh()
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    let fonts = ui.app.FontSet.new()
+    fonts.add(FACE_ICON, "Segoe Fluent Icons")
+    r.set_fonts(move fonts)
+    let px: Vec<u8> = []
+    // Sin tope: ni la ventana ni el hilo se bloquean al escribir.
+    let ch: std.sync.Channel<Reply> = std.sync.Channel.new(0)
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.new(0)
+    let epoch: u64 = 0
+    let hand = false
+    scope {
+        let worker = fork { work(asks, ch) }
+        if live && s.connected {
+            s.sync = .Loading
+            let _ = asks.try_send(Ask.Cache { epoch })
+        }
+        while r.next(mut s, shell, draw_window, update) {
+            while ch.try_recv() is .Ok(reply) {
+                if reply.epoch == epoch { finish(mut s, move reply.job) }
+                r.invalidate(ui.app.MAIN)
+            }
+            if s.want.clock { tick(mut s, live) }
+            if s.want.save_url || s.want.forget {
+                if !live {
+                    s.setup_error = "Esto es una muestra: abre la app sin --demo ni --ics para conectar tu calendario"
+                } else if s.want.forget {
+                    epoch += 1
+                    drop_data(mut s)
+                    s.setup = false
+                    s.sync = .Loading
+                    let _ = asks.try_send(Ask.Forget { epoch })
+                } else if check_url(mut s) is .Some(url) {
+                    epoch += 1
+                    drop_data(mut s)
+                    s.calendar = calendar_of(url)
+                    s.connected = true
+                    s.setup = false
+                    s.sync = .Loading
+                    let _ = asks.try_send(Ask.Connect { epoch, url })
+                }
+                s.want.save_url = false
+                s.want.forget = false
+                r.invalidate(ui.app.MAIN)
+            }
+            if s.want.sync {
+                s.want.sync = false
+                if live && s.connected && !(s.sync is .Loading) {
+                    s.sync = .Loading
+                    let _ = asks.try_send(Ask.Download { epoch })
+                    r.invalidate(ui.app.MAIN)
+                }
+            }
+            if !s.want.copy.is_empty() && !win.copy_text(std.mem.take(mut s.want.copy)) {
+                s.say("Otro programa tiene ocupado el portapapeles: copia el localizador a mano")
+                r.invalidate(ui.app.MAIN)
+            }
+            if !s.want.open.is_empty() && !win.open_url(std.mem.take(mut s.want.open)) {
+                s.say("Windows no pudo abrir el enlace")
+                r.invalidate(ui.app.MAIN)
+            }
+            // Cursor de mano sobre una ruta o una barra con aperturas: se ve que se pueden pulsar.
+            let bar = s.hover_day < s.book.bars.len() && s.book.bars[s.hover_day].trips > 0
+            let over = bar || s.hover_line != NO_LINE && s.drag is .None
+            if over != hand {
+                hand = over
+                let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.set_cursor(if over { .Pointer } else { .Default }) }
+            }
+            if s.want.raster {
+                paint_map(mut s, mut r, mut px)
+                s.want.raster = false
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        // La ventana se cierra antes de esperar al hilo: una descarga lenta no la deja congelada.
+        r.close()
+        std.sync.Channel.close(asks)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move ch)
+    0
+}
+
+/// Vive lo mismo que la ventana: espera encargos sin gastar CPU y, al cerrarse la cola, termina los pendientes.
+priv fn work(asks: std.sync.Channel<Ask>, out: std.sync.Channel<Reply>) needs { win.Sys } {
+    try {
+        while true {
+            let reply = match asks.recv()? {
+                .Cache { epoch } => Reply { epoch, job: read_cache() }
+                .Download { epoch } => Reply { epoch, job: download() }
+                .Connect { epoch, url } => Reply { epoch, job: first_download(url) }
+                .Forget { epoch } => Reply { epoch, job: if win.forget_url() { Job.Nothing } else { Job.Unwiped } }
+            }
+            let _ = out.send(move reply)
+        }
+    } catch {
+        std.sync.ChannelClosed { .. } => {}
+    }
+}
+
+/// La copia local empieza con "X-SAVED:<minuto>": sin red se puede decir de cuándo son los datos.
+const SAVED: str = "X-SAVED:"
+
+priv fn read_cache() -> Job needs { win.Sys } {
+    let .Some(ics) = win.load_cache() else { return Job.Nothing }
+    Job.Cached { saved_co: saved_at(ics.view_of()), feed: feed.parse(ics.view_of()) }
+}
+
+pub fn saved_at(ics: [u8]) -> i64 {
+    if !ics.starts_with(SAVED) { return 0 }
+    let n: i64 = 0
+    for i in SAVED.len()..std.num.min(ics.len(), SAVED.len() + 12) {
+        let c = ics[i]
+        if c < '0' || c > '9' { break }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    n
+}
+
+/// Primero se borra lo del calendario anterior: si la descarga falla, no deben quedar sus pasajeros.
+priv fn first_download(url: str) -> Job needs { win.Sys } {
+    let _ = win.forget_url()
+    if win.save_url(url) { download() } else { Job.Unsaved }
+}
+
+/// La dirección secreta se lee cifrada del disco en cada descarga; no se guarda en memoria.
+priv fn download() -> Job needs { win.Sys } {
+    let url = win.load_url() ?? ""
+    if url.is_empty() { return Job.Failed { text: "No se pudo leer la dirección guardada" } }
+    match win.fetch_calendar(url) {
+        .Ok(ics) => {
+            if !feed.looks_like_ics(ics.view_of()) { return Job.Failed { text: "Google no devolvió un calendario" } }
+            let copy = std.bytes.Bytes.new()
+            copy.push_str("$SAVED${win.now_co()}\r\n")
+            copy.push_bytes(ics.view_of())
+            let _ = win.save_cache(copy.view_of())
+            Job.Fresh { feed: feed.parse(ics.view_of()) }
+        }
+        .Err(e) => Job.Failed { text: net_text(e) }
+    }
+}
+
+pub fn net_text(e: win.NetError) -> str {
+    match e {
+        .BadUrl => "La dirección guardada no es válida"
+        .Offline => "Sin internet: se muestran los últimos datos"
+        .Timeout => "Google tardó demasiado en responder"
+        .Tls => "No se pudo verificar la conexión segura"
+        .Status { code } => if code == 404 { "Google ya no reconoce la dirección secreta" } else { "Google respondió con el error $code" }
+        .TooBig => "El calendario es demasiado grande"
+        .Other { code } => "Error de red $code"
+    }
+}
+
+priv fn finish(mut s: Ui, move job: Job) {
+    match move job {
+        .Cached { feed, saved_co } => { adopt(mut s, move feed); s.synced_co = saved_co; s.sync = .Idle; s.want.sync = true }
+        .Nothing => { s.sync = .Idle; s.want.sync = true }
+        .Fresh { feed } => {
+            adopt(mut s, move feed)
+            s.sync = .Idle
+            s.sync_error = ""
+            s.synced_co = s.book.now_co
+        }
+        .Failed { text } => { s.sync = .Failed; s.sync_error = text }
+        .Unsaved => {
+            s.connected = false
+            s.sync = .Idle
+            s.setup_error = "Windows no pudo guardar la dirección cifrada"
+        }
+        .Unwiped => { s.sync = .Idle; s.say("No se pudieron borrar los datos guardados en %APPDATA%\\CheckinRadar") }
+    }
+}
+
+priv fn adopt(mut s: Ui, move f: feed.Feed) {
+    s.last_sweep = f.last_sweep.clone()
+    if f.bad > 0 { s.say("Hay ${f.bad} eventos de check-in que no se pudieron leer") }
+    s.book.trips = f.trips
+    s.refresh()
+}
+
+/// Cada 20 s: solo se recalcula si cambió el minuto, y se sincroniza cada 5 minutos.
+priv fn tick(mut s: Ui, live: bool) needs { win.Sys } {
+    s.want.clock = false
+    let now = win.now_co()
+    if now == s.book.now_co { return }
+    s.book.now_co = now
+    s.refresh()
+    if !s.toast.is_empty() && now > s.toast_co { s.toast = "" }
+    if live && s.connected && now - s.synced_co >= SYNC_EVERY_MIN && !(s.sync is .Loading) { s.want.sync = true }
+}
+
+priv fn check_url(mut s: Ui) -> Option<str> {
+    let next = s.setup_url.trim().clone()
+    if win.is_calendar_url(next) { s.setup_url = ""; return .Some(next) }
+    s.setup_error = "Esa no es una dirección iCal de Google. Debe empezar por https://calendar.google.com/calendar/ical/ y terminar en basic.ics"
+    .None
+}
+
+/// Olvida al instante lo que hay en pantalla; el disco lo borra el hilo.
+priv fn drop_data(mut s: Ui) {
+    s.connected = false
+    s.calendar = ""
+    s.synced_co = 0
+    s.sync_error = ""
+    s.last_sweep = ""
+    s.book.trips = []
+    s.book.chosen = ""
+    s.book.leg = .None
+    s.book.day = .None
+    s.book.airline = ""
+    s.look()
+}
+
+priv fn paint_map(mut s: Ui, mut r: ui.app.Runner<ui.app.Main, Msg>, mut px: Vec<u8>) needs { ui.WindowHost } {
+    let l = lay(s.win.w, s.win.h)
+    let glows: Vec<geo.Glow> = []
+    for p in s.stops {
+        if !p.hot { continue }
+        let q = geo.project(s.cam, l.mid_w, l.map_h, p.lon, p.lat)
+        glows.push(geo.Glow { x: q.x, y: q.y, radius: 150.0, strength: 0.9 })
+    }
+    let w = l.mid_w.to_u64()
+    let h = l.map_h.to_u64()
+    geo.raster(s.cam, w, h, s.win.scale, glows.view_of(), mut px)
+    let (pw, ph) = geo.raster_size(w, h, s.win.scale)
+    if px.len() != pw * ph * 4 { return }
+    let old = s.img
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        s.img = if old.is_none() { w.upload_image(px.view_of(), pw, ph) } else { w.replace_image(old, px.view_of(), pw, ph) }
+    }
+}
+
+priv fn shell(s: Ui, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Check-in Radar", ui.app.WindowSpec {
+        kind: ui.app.WindowKind.Standard { initial_size: ui.Size { w: 1480.0, h: 940.0 }, min: .Some(ui.Size { w: 1120.0, h: 720.0 }) }
+    })
+    sh.on_change { info => Msg.Win(info) }
+    sh.every("clock", std.time.seconds(20), Msg.Clock)
+    if s.pulse { sh.every("pulse${s.pulse_gen}", std.time.seconds(8), Msg.PulseEnd) }
+    // Mientras hay un trabajo en marcha, despierta el bucle para recoger el resultado.
+    if s.sync is .Loading { sh.every("poll", std.time.millis(60), Msg.Poll) }
+}
+
+priv fn draw_window(_id: ui.app.Main, s: Ui, mut v: ui.View<Msg>) { draw(s, mut v) }

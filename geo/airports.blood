@@ -1,0 +1,644 @@
+// Generado por tools/gen_airports.py. No editar: cambia la tabla del generador.
+namespace geo
+
+priv const AIRPORTS: u64 = 194
+
+/// Códigos IATA ordenados y pegados, tres bytes cada uno.
+priv const CODES: [u8; 582] = b"ADZAEPAGPALCAMSAPOAQPARNASUATHATLAUAAUCAXMBAQBCNBERBGABGIBIOBKKBOGBOSBRCBRUBSBBSCBUDBUNBZECAICCSCDGCGHCLOCLTCMNCORCPHCTGCUCCUNCURCUZCZUDCADENDFWDOHDUBDXBEJAEOHEWREYPEZEFCOFLAFLLFLNFLRFORFRAGDLGIGGPIGPSGRUGUAGVAGYEHAVHELHNDIADIAHIBEICNIGRIGUIPIISTJFKKINLASLAXLETLGALGWLHRLIMLINLIRLISLMCLPALPBLQMMADMAOMARMBJMCOMDEMDZMEXMGAMIAMIDMTRMTYMUCMVDMVPMXPMZLNAPNASNLUNQUNRTNVAOCVOPOORDORYOSLPACPCRPDAPEIPHLPMIPMVPOSPPNPRGPSOPTXPTYPUJPUQPUUPVAPVRRCHRECRVESALSAPSCLSCQSDQSDUSEASFOSINSJDSJESJOSJUSMRSSASTISVISVQSXMSYDTCOTFNTGUTLCTLUTLVTMETPATQOUIBUIOUSHVCEVGZVIEVLCVLNVRAVUPVVCVVIXPLYULYVRYYZZRH"
+
+/// Latitud y longitud de cada aeropuerto, en el orden de `CODES`.
+priv const PLACES: [f32; 388] = [
+    12.5836, -81.7112 // ADZ
+    -34.5592, -58.4156 // AEP
+    36.6749, -4.4991 // AGP
+    38.2822, -0.5582 // ALC
+    52.3086, 4.7639 // AMS
+    7.8120, -76.7164 // APO
+    -16.3411, -71.5831 // AQP
+    59.6519, 17.9186 // ARN
+    -25.2400, -57.5200 // ASU
+    37.9364, 23.9445 // ATH
+    33.6367, -84.4281 // ATL
+    12.5014, -70.0152 // AUA
+    7.0689, -70.7369 // AUC
+    4.4528, -75.7664 // AXM
+    10.8896, -74.7808 // BAQ
+    41.2971, 2.0785 // BCN
+    52.3667, 13.5033 // BER
+    7.1265, -73.1848 // BGA
+    13.0746, -59.4925 // BGI
+    43.3011, -2.9106 // BIO
+    13.6811, 100.7473 // BKK
+    4.7016, -74.1469 // BOG
+    42.3643, -71.0052 // BOS
+    -41.1512, -71.1575 // BRC
+    50.9014, 4.4844 // BRU
+    -15.8711, -47.9186 // BSB
+    6.2029, -77.3947 // BSC
+    47.4369, 19.2556 // BUD
+    3.8196, -76.9898 // BUN
+    17.5391, -88.3082 // BZE
+    30.1219, 31.4056 // CAI
+    10.6031, -66.9906 // CCS
+    49.0128, 2.5500 // CDG
+    -23.6261, -46.6564 // CGH
+    3.5432, -76.3816 // CLO
+    35.2140, -80.9431 // CLT
+    33.3675, -7.5900 // CMN
+    -31.3236, -64.2080 // COR
+    55.6179, 12.6560 // CPH
+    10.4424, -75.5130 // CTG
+    7.9276, -72.5115 // CUC
+    21.0365, -86.8771 // CUN
+    12.1889, -68.9598 // CUR
+    -13.5357, -71.9388 // CUZ
+    9.3327, -75.2856 // CZU
+    38.8521, -77.0377 // DCA
+    39.8617, -104.6732 // DEN
+    32.8968, -97.0380 // DFW
+    25.2731, 51.6081 // DOH
+    53.4213, -6.2701 // DUB
+    25.2528, 55.3644 // DXB
+    7.0243, -73.8068 // EJA
+    6.2205, -75.5906 // EOH
+    40.6925, -74.1687 // EWR
+    5.3191, -72.3840 // EYP
+    -34.8222, -58.5358 // EZE
+    41.8003, 12.2389 // FCO
+    1.5892, -75.5644 // FLA
+    26.0726, -80.1527 // FLL
+    -27.6703, -48.5525 // FLN
+    43.8100, 11.2051 // FLR
+    -3.7763, -38.5326 // FOR
+    50.0333, 8.5706 // FRA
+    20.5218, -103.3112 // GDL
+    -22.8100, -43.2506 // GIG
+    2.5701, -77.8986 // GPI
+    -0.4538, -90.2659 // GPS
+    -23.4356, -46.4731 // GRU
+    14.5833, -90.5275 // GUA
+    46.2381, 6.1090 // GVA
+    -2.1574, -79.8836 // GYE
+    22.9892, -82.4091 // HAV
+    60.3172, 24.9633 // HEL
+    35.5523, 139.7797 // HND
+    38.9445, -77.4558 // IAD
+    29.9844, -95.3414 // IAH
+    4.4216, -75.1333 // IBE
+    37.4691, 126.4505 // ICN
+    -25.7373, -54.4734 // IGR
+    -25.6003, -54.4850 // IGU
+    0.8619, -77.6718 // IPI
+    41.2753, 28.7519 // IST
+    40.6398, -73.7789 // JFK
+    17.9357, -76.7875 // KIN
+    36.0801, -115.1522 // LAS
+    33.9425, -118.4081 // LAX
+    -4.1935, -69.9432 // LET
+    40.7772, -73.8726 // LGA
+    51.1481, -0.1903 // LGW
+    51.4706, -0.4619 // LHR
+    -12.0219, -77.1143 // LIM
+    45.4451, 9.2767 // LIN
+    10.5933, -85.5444 // LIR
+    38.7813, -9.1359 // LIS
+    2.1730, -73.7862 // LMC
+    27.9319, -15.3866 // LPA
+    -16.5133, -68.1923 // LPB
+    -0.1823, -74.7708 // LQM
+    40.4719, -3.5626 // MAD
+    -3.0386, -60.0497 // MAO
+    10.5582, -71.7279 // MAR
+    18.5037, -77.9134 // MBJ
+    28.4294, -81.3090 // MCO
+    6.1645, -75.4231 // MDE
+    -32.8317, -68.7929 // MDZ
+    19.4363, -99.0721 // MEX
+    12.1415, -86.1682 // MGA
+    25.7959, -80.2870 // MIA
+    20.9370, -89.6577 // MID
+    8.8237, -75.8258 // MTR
+    25.7785, -100.1069 // MTY
+    48.3538, 11.7861 // MUC
+    -34.8384, -56.0308 // MVD
+    1.2537, -70.2339 // MVP
+    45.6306, 8.7281 // MXP
+    5.0296, -75.4647 // MZL
+    40.8860, 14.2908 // NAP
+    25.0390, -77.4662 // NAS
+    19.7561, -99.0153 // NLU
+    5.6964, -77.2806 // NQU
+    35.7647, 140.3864 // NRT
+    2.9502, -75.2940 // NVA
+    8.3151, -73.3583 // OCV
+    41.2481, -8.6814 // OPO
+    41.9786, -87.9048 // ORD
+    48.7253, 2.3594 // ORY
+    60.1939, 11.1004 // OSL
+    8.9733, -79.5556 // PAC
+    6.1847, -67.4932 // PCR
+    3.8535, -67.9062 // PDA
+    4.8127, -75.7395 // PEI
+    39.8719, -75.2411 // PHL
+    39.5517, 2.7388 // PMI
+    10.9126, -63.9666 // PMV
+    10.5954, -61.3372 // POS
+    2.4544, -76.6093 // PPN
+    50.1008, 14.2600 // PRG
+    1.3963, -77.2915 // PSO
+    1.8578, -76.0857 // PTX
+    9.0714, -79.3835 // PTY
+    18.5674, -68.3634 // PUJ
+    -53.0026, -70.8546 // PUQ
+    0.5052, -76.5008 // PUU
+    13.3569, -81.3583 // PVA
+    20.6801, -105.2544 // PVR
+    11.5262, -72.9260 // RCH
+    -8.1265, -34.9236 // REC
+    6.9181, -71.8619 // RVE
+    13.4409, -89.0557 // SAL
+    15.4526, -87.9236 // SAP
+    -33.3930, -70.7858 // SCL
+    42.8963, -8.4151 // SCQ
+    18.4297, -69.6689 // SDQ
+    -22.9105, -43.1631 // SDU
+    47.4490, -122.3093 // SEA
+    37.6190, -122.3749 // SFO
+    1.3502, 103.9944 // SIN
+    23.1518, -109.7211 // SJD
+    2.5797, -72.6394 // SJE
+    9.9939, -84.2088 // SJO
+    18.4394, -66.0018 // SJU
+    11.1196, -74.2306 // SMR
+    -12.9086, -38.3225 // SSA
+    19.4061, -70.6047 // STI
+    2.1522, -74.7663 // SVI
+    37.4180, -5.8931 // SVQ
+    18.0410, -63.1089 // SXM
+    -33.9461, 151.1772 // SYD
+    1.8144, -78.7492 // TCO
+    28.4827, -16.3415 // TFN
+    14.0609, -87.2172 // TGU
+    19.3371, -99.5660 // TLC
+    9.5095, -75.5854 // TLU
+    32.0114, 34.8867 // TLV
+    6.4511, -71.7603 // TME
+    27.9755, -82.5332 // TPA
+    20.1697, -87.6603 // TQO
+    5.6908, -76.6412 // UIB
+    -0.1292, -78.3575 // UIO
+    -54.8433, -68.2958 // USH
+    45.5053, 12.3519 // VCE
+    0.9788, -76.6056 // VGZ
+    48.1103, 16.5697 // VIE
+    39.4893, -0.4816 // VLC
+    10.1497, -67.9284 // VLN
+    23.0344, -81.4353 // VRA
+    10.4350, -73.2495 // VUP
+    4.1679, -73.6138 // VVC
+    -17.6448, -63.1354 // VVI
+    14.3824, -87.6212 // XPL
+    45.4706, -73.7408 // YUL
+    49.1939, -123.1844 // YVR
+    43.6772, -79.6306 // YYZ
+    47.4647, 8.5492 // ZRH
+]
+
+/// Ciudad y país de cada aeropuerto, como índices de `name_text`.
+priv const LABELS: [u16; 388] = [
+    182, 51 // ADZ
+    34, 5 // AEP
+    134, 73 // AGP
+    1, 73 // ALC
+    234, 155 // AMS
+    2, 51 // APO
+    4, 157 // AQP
+    76, 202 // ARN
+    8, 152 // ASU
+    9, 88 // ATH
+    10, 74 // ATL
+    7, 7 // AUA
+    3, 51 // AUC
+    6, 51 // AXM
+    20, 51 // BAQ
+    17, 73 // BCN
+    22, 0 // BER
+    31, 51 // BGA
+    29, 16 // BGI
+    23, 73 // BIO
+    15, 206 // BKK
+    24, 51 // BOG
+    26, 74 // BOS
+    18, 5 // BRC
+    30, 35 // BRU
+    28, 27 // BSB
+    14, 51 // BSC
+    32, 96 // BUD
+    33, 51 // BUN
+    47, 21 // BZE
+    70, 69 // CAI
+    39, 227 // CCS
+    153, 84 // CDG
+    204, 27 // CGH
+    36, 51 // CLO
+    43, 74 // CLT
+    41, 123 // CMN
+    60, 5 // COR
+    53, 64 // CPH
+    40, 51 // CTG
+    61, 51 // CUC
+    38, 136 // CUN
+    58, 58 // CUR
+    59, 157 // CUZ
+    55, 51 // CZU
+    231, 74 // DCA
+    63, 74 // DEN
+    62, 74 // DFW
+    65, 42 // DOH
+    66, 100 // DUB
+    67, 72 // DXB
+    19, 51 // EJA
+    124, 51 // EOH
+    140, 74 // EWR
+    232, 51 // EYP
+    34, 5 // EZE
+    179, 103 // FCO
+    79, 51 // FLA
+    81, 74 // FLL
+    80, 27 // FLN
+    79, 103 // FLR
+    82, 27 // FOR
+    85, 0 // FRA
+    89, 136 // GDL
+    180, 27 // GIG
+    90, 51 // GPI
+    101, 68 // GPS
+    204, 27 // GRU
+    48, 91 // GUA
+    86, 203 // GVA
+    92, 68 // GYE
+    107, 57 // HAV
+    93, 78 // HEL
+    212, 105 // HND
+    231, 74 // IAD
+    95, 74 // IAH
+    97, 51 // IBE
+    200, 54 // ICN
+    167, 5 // IGR
+    83, 27 // IGU
+    99, 51 // IPI
+    75, 219 // IST
+    143, 74 // JFK
+    106, 104 // KIN
+    110, 74 // LAS
+    117, 74 // LAX
+    111, 51 // LET
+    143, 74 // LGA
+    115, 176 // LGW
+    115, 176 // LHR
+    113, 157 // LIM
+    127, 103 // LIN
+    112, 56 // LIR
+    114, 161 // LIS
+    108, 51 // LMC
+    87, 73 // LPA
+    109, 25 // LPB
+    168, 51 // LQM
+    118, 73 // MAD
+    120, 27 // MAO
+    122, 227 // MAR
+    129, 104 // MBJ
+    148, 74 // MCO
+    124, 51 // MDE
+    125, 5 // MDZ
+    49, 136 // MEX
+    119, 141 // MGA
+    126, 74 // MIA
+    135, 136 // MID
+    131, 51 // MTR
+    130, 136 // MTY
+    137, 0 // MUC
+    132, 220 // MVD
+    128, 51 // MVP
+    127, 103 // MXP
+    121, 51 // MZL
+    145, 103 // NAP
+    138, 13 // NAS
+    49, 136 // NLU
+    144, 51 // NQU
+    212, 105 // NRT
+    139, 51 // NVA
+    146, 51 // OCV
+    147, 161 // OPO
+    45, 74 // ORD
+    153, 84 // ORY
+    149, 142 // OSL
+    50, 151 // PAC
+    165, 51 // PCR
+    98, 51 // PDA
+    156, 51 // PEI
+    77, 74 // PHL
+    150, 73 // PMI
+    160, 227 // PMV
+    166, 216 // POS
+    159, 51 // PPN
+    162, 44 // PRG
+    154, 51 // PSO
+    158, 51 // PTX
+    50, 151 // PTY
+    172, 177 // PUJ
+    171, 46 // PUQ
+    164, 51 // PUU
+    163, 51 // PVA
+    170, 136 // PVR
+    178, 51 // RCH
+    175, 27 // REC
+    197, 51 // RVE
+    189, 71 // SAL
+    188, 94 // SAP
+    193, 46 // SCL
+    194, 73 // SCQ
+    196, 177 // SDQ
+    180, 27 // SDU
+    198, 74 // SEA
+    183, 74 // SFO
+    201, 201 // SIN
+    116, 136 // SJD
+    185, 51 // SJE
+    184, 56 // SJO
+    186, 169 // SJU
+    192, 51 // SMR
+    181, 27 // SSA
+    195, 177 // STI
+    190, 51 // SVI
+    199, 73 // SVQ
+    187, 187 // SXM
+    205, 11 // SYD
+    218, 51 // TCO
+    211, 73 // TFN
+    209, 94 // TGU
+    213, 136 // TLC
+    214, 51 // TLU
+    210, 102 // TLV
+    207, 51 // TME
+    208, 74 // TPA
+    217, 136 // TQO
+    173, 51 // UIB
+    174, 68 // UIO
+    221, 5 // USH
+    226, 103 // VCE
+    229, 51 // VGZ
+    228, 12 // VIE
+    222, 73 // VLC
+    222, 227 // VLN
+    225, 57 // VRA
+    223, 51 // VUP
+    230, 51 // VVC
+    191, 25 // VVI
+    52, 94 // XPL
+    133, 37 // YUL
+    224, 37 // YVR
+    215, 37 // YYZ
+    233, 203 // ZRH
+]
+
+priv fn name_text(id: u16) -> view str {
+    match id {
+        0 => "Alemania"
+        1 => "Alicante"
+        2 => "Apartadó"
+        3 => "Arauca"
+        4 => "Arequipa"
+        5 => "Argentina"
+        6 => "Armenia"
+        7 => "Aruba"
+        8 => "Asunción"
+        9 => "Atenas"
+        10 => "Atlanta"
+        11 => "Australia"
+        12 => "Austria"
+        13 => "Bahamas"
+        14 => "Bahía Solano"
+        15 => "Bangkok"
+        16 => "Barbados"
+        17 => "Barcelona"
+        18 => "Bariloche"
+        19 => "Barrancabermeja"
+        20 => "Barranquilla"
+        21 => "Belice"
+        22 => "Berlín"
+        23 => "Bilbao"
+        24 => "Bogotá"
+        25 => "Bolivia"
+        26 => "Boston"
+        27 => "Brasil"
+        28 => "Brasilia"
+        29 => "Bridgetown"
+        30 => "Bruselas"
+        31 => "Bucaramanga"
+        32 => "Budapest"
+        33 => "Buenaventura"
+        34 => "Buenos Aires"
+        35 => "Bélgica"
+        36 => "Cali"
+        37 => "Canadá"
+        38 => "Cancún"
+        39 => "Caracas"
+        40 => "Cartagena"
+        41 => "Casablanca"
+        42 => "Catar"
+        43 => "Charlotte"
+        44 => "Chequia"
+        45 => "Chicago"
+        46 => "Chile"
+        47 => "Ciudad de Belice"
+        48 => "Ciudad de Guatemala"
+        49 => "Ciudad de México"
+        50 => "Ciudad de Panamá"
+        51 => "Colombia"
+        52 => "Comayagua"
+        53 => "Copenhague"
+        54 => "Corea del Sur"
+        55 => "Corozal"
+        56 => "Costa Rica"
+        57 => "Cuba"
+        58 => "Curazao"
+        59 => "Cusco"
+        60 => "Córdoba"
+        61 => "Cúcuta"
+        62 => "Dallas"
+        63 => "Denver"
+        64 => "Dinamarca"
+        65 => "Doha"
+        66 => "Dublín"
+        67 => "Dubái"
+        68 => "Ecuador"
+        69 => "Egipto"
+        70 => "El Cairo"
+        71 => "El Salvador"
+        72 => "Emiratos Árabes Unidos"
+        73 => "España"
+        74 => "Estados Unidos"
+        75 => "Estambul"
+        76 => "Estocolmo"
+        77 => "Filadelfia"
+        78 => "Finlandia"
+        79 => "Florencia"
+        80 => "Florianópolis"
+        81 => "Fort Lauderdale"
+        82 => "Fortaleza"
+        83 => "Foz de Iguazú"
+        84 => "Francia"
+        85 => "Fráncfort"
+        86 => "Ginebra"
+        87 => "Gran Canaria"
+        88 => "Grecia"
+        89 => "Guadalajara"
+        90 => "Guapi"
+        91 => "Guatemala"
+        92 => "Guayaquil"
+        93 => "Helsinki"
+        94 => "Honduras"
+        95 => "Houston"
+        96 => "Hungría"
+        97 => "Ibagué"
+        98 => "Inírida"
+        99 => "Ipiales"
+        100 => "Irlanda"
+        101 => "Islas Galápagos"
+        102 => "Israel"
+        103 => "Italia"
+        104 => "Jamaica"
+        105 => "Japón"
+        106 => "Kingston"
+        107 => "La Habana"
+        108 => "La Macarena"
+        109 => "La Paz"
+        110 => "Las Vegas"
+        111 => "Leticia"
+        112 => "Liberia"
+        113 => "Lima"
+        114 => "Lisboa"
+        115 => "Londres"
+        116 => "Los Cabos"
+        117 => "Los Ángeles"
+        118 => "Madrid"
+        119 => "Managua"
+        120 => "Manaos"
+        121 => "Manizales"
+        122 => "Maracaibo"
+        123 => "Marruecos"
+        124 => "Medellín"
+        125 => "Mendoza"
+        126 => "Miami"
+        127 => "Milán"
+        128 => "Mitú"
+        129 => "Montego Bay"
+        130 => "Monterrey"
+        131 => "Montería"
+        132 => "Montevideo"
+        133 => "Montreal"
+        134 => "Málaga"
+        135 => "Mérida"
+        136 => "México"
+        137 => "Múnich"
+        138 => "Nasáu"
+        139 => "Neiva"
+        140 => "Newark"
+        141 => "Nicaragua"
+        142 => "Noruega"
+        143 => "Nueva York"
+        144 => "Nuquí"
+        145 => "Nápoles"
+        146 => "Ocaña"
+        147 => "Oporto"
+        148 => "Orlando"
+        149 => "Oslo"
+        150 => "Palma de Mallorca"
+        151 => "Panamá"
+        152 => "Paraguay"
+        153 => "París"
+        154 => "Pasto"
+        155 => "Países Bajos"
+        156 => "Pereira"
+        157 => "Perú"
+        158 => "Pitalito"
+        159 => "Popayán"
+        160 => "Porlamar"
+        161 => "Portugal"
+        162 => "Praga"
+        163 => "Providencia"
+        164 => "Puerto Asís"
+        165 => "Puerto Carreño"
+        166 => "Puerto España"
+        167 => "Puerto Iguazú"
+        168 => "Puerto Leguízamo"
+        169 => "Puerto Rico"
+        170 => "Puerto Vallarta"
+        171 => "Punta Arenas"
+        172 => "Punta Cana"
+        173 => "Quibdó"
+        174 => "Quito"
+        175 => "Recife"
+        176 => "Reino Unido"
+        177 => "República Dominicana"
+        178 => "Riohacha"
+        179 => "Roma"
+        180 => "Río de Janeiro"
+        181 => "Salvador de Bahía"
+        182 => "San Andrés"
+        183 => "San Francisco"
+        184 => "San José"
+        185 => "San José del Guaviare"
+        186 => "San Juan"
+        187 => "San Martín"
+        188 => "San Pedro Sula"
+        189 => "San Salvador"
+        190 => "San Vicente del Caguán"
+        191 => "Santa Cruz de la Sierra"
+        192 => "Santa Marta"
+        193 => "Santiago de Chile"
+        194 => "Santiago de Compostela"
+        195 => "Santiago de los Caballeros"
+        196 => "Santo Domingo"
+        197 => "Saravena"
+        198 => "Seattle"
+        199 => "Sevilla"
+        200 => "Seúl"
+        201 => "Singapur"
+        202 => "Suecia"
+        203 => "Suiza"
+        204 => "São Paulo"
+        205 => "Sídney"
+        206 => "Tailandia"
+        207 => "Tame"
+        208 => "Tampa"
+        209 => "Tegucigalpa"
+        210 => "Tel Aviv"
+        211 => "Tenerife"
+        212 => "Tokio"
+        213 => "Toluca"
+        214 => "Tolú"
+        215 => "Toronto"
+        216 => "Trinidad y Tobago"
+        217 => "Tulum"
+        218 => "Tumaco"
+        219 => "Turquía"
+        220 => "Uruguay"
+        221 => "Ushuaia"
+        222 => "Valencia"
+        223 => "Valledupar"
+        224 => "Vancouver"
+        225 => "Varadero"
+        226 => "Venecia"
+        227 => "Venezuela"
+        228 => "Viena"
+        229 => "Villagarzón"
+        230 => "Villavicencio"
+        231 => "Washington"
+        232 => "Yopal"
+        233 => "Zúrich"
+        234 => "Ámsterdam"
+        _ => ""
+    }
+}

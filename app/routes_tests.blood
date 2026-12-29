@@ -1,0 +1,211 @@
+namespace app
+
+priv fn demo_ui() -> Ui {
+    let s = Ui {}
+    s.book.now_co = model.civil_minutes(2027, 1, 10, 9, 30)
+    s.book.trips = demo_trips(s.book.now_co)
+    s.book.range = .All
+    s.connected = true
+    s.refresh()
+    s
+}
+
+priv fn map_size(s: Ui) -> ui.Size {
+    let l = lay(s.win.w, s.win.h)
+    ui.Size { w: l.mid_w, h: l.map_h }
+}
+
+/// Un punto de la ruta, lejos de los aeropuertos.
+priv fn middle(s: Ui, line: u64) -> geo.P {
+    trace(s, map_size(s), s.lines[line]).at(0.45)
+}
+
+test "cada ruta dibujada se puede pulsar" {
+    let s = demo_ui()
+    assert s.lines.len() >= 8
+    for i in 0..s.lines.len() {
+        let p = middle(s, i)
+        assert line_at(s, map_size(s), p.x, p.y) == i
+    }
+    assert line_at(s, map_size(s), -500.0, -500.0) == NO_LINE
+    assert leg_of(s, NO_LINE) is .None
+}
+
+test "pulsar una ruta deja en el listado a quienes viajan en ella" {
+    let s = demo_ui()
+    let want = leg_between("PTY", "BGA")
+    let line = NO_LINE
+    for i in 0..s.lines.len() { if leg_of(s, i) == Option.Some(want.clone()) { line = i } }
+    assert line != NO_LINE
+    let all = s.book.shown.len()
+    let cam = s.cam
+    let p = middle(s, line)
+    click_map(mut s, p)
+    assert s.book.leg == Option.Some(want.clone())
+    assert s.book.listed.len() > 0 && s.book.listed.len() < all && s.book.shown.len() == all
+    for ix in s.book.listed { assert flies(s.book.trips[ix], want) }
+    // El detalle es de alguien del listado, solo se enciende el tramo y el mapa no salta.
+    assert s.book.listed.contains(s.book.sel ?? NO_LINE)
+    let hot: u64 = 0
+    for l in s.lines { if l.hot { hot += 1 } }
+    assert hot == 1 && s.cam == cam
+    // La misma ruta otra vez la suelta.
+    let on = NO_LINE
+    for i in 0..s.lines.len() { if s.lines[i].hot { on = i } }
+    let q = middle(s, on)
+    click_map(mut s, q)
+    assert s.book.leg is .None && s.book.listed.len() == all
+}
+
+test "elegir pasajero mantiene la ruta y una zona vacía la suelta" {
+    let s = demo_ui()
+    s.book.leg = .Some(leg_between("BOG", "MAD"))
+    s.refresh()
+    let n = s.book.listed.len()
+    assert n > 0
+    s.book.chosen = s.book.trips[s.book.listed[n - 1]].uid.clone()
+    s.look()
+    assert s.book.leg is .Some && s.book.listed.len() == n && s.book.sel == Option.Some(s.book.listed[n - 1])
+    click_map(mut s, geo.P { x: -500.0, y: -500.0 })
+    assert s.book.leg is .None
+}
+
+test "ida y regreso son la misma ruta y las escalas no cuentan como directo" {
+    let s = demo_ui()
+    let t = s.book.trips[0].clone()
+    t.route = ["BGA", "PTY", "PUJ"]
+    assert flies(t, leg_between("PTY", "BGA")) && flies(t, leg_between("BGA", "PTY")) && flies(t, leg_between("PUJ", "PTY"))
+    assert !flies(t, leg_between("BGA", "PUJ"))
+    // Un código sin coordenadas se salta, igual que en el mapa.
+    t.route = ["BGA", "QQQ", "PUJ"]
+    assert flies(t, leg_between("BGA", "PUJ"))
+}
+
+test "una ruta sin nadie en el filtro actual se suelta sola" {
+    let s = demo_ui()
+    s.book.leg = .Some(leg_between("BOG", "MAD"))
+    s.book.airline = "WINGO"
+    s.refresh()
+    assert s.book.leg is .None && s.book.listed.len() == s.book.shown.len()
+}
+
+test "la rueda hacia arriba acerca el mapa y hacia abajo lo aleja" {
+    let s = demo_ui()
+    let ppd = s.cam.ppd
+    // La librería da dy negativo al girar hacia arriba.
+    wheel_map(mut s, 300.0, 200.0, -1.0)
+    assert s.cam.ppd > ppd
+    wheel_map(mut s, 300.0, 200.0, 1.0)
+    wheel_map(mut s, 300.0, 200.0, 1.0)
+    assert s.cam.ppd < ppd
+}
+
+/// Posición en el gráfico del primer día con más de un trayecto, o con uno.
+priv fn busy_day(s: Ui) -> u64 {
+    let best: u64 = 0
+    for i in 0..s.book.bars.len() { if s.book.bars[i].trips > s.book.bars[best].trips { best = i } }
+    best
+}
+
+test "pulsar una barra muestra justo lo que cuenta" {
+    let s = demo_ui()
+    // Aunque la pestaña y el rango dejen fuera ese día.
+    s.book.tab = .Open
+    s.book.range = .Day
+    s.book.query = "nadie"
+    s.refresh()
+    for i in 0..s.book.bars.len() {
+        let bar = s.book.bars[i]
+        if bar.trips == 0 { continue }
+        pick_day(mut s, i)
+        assert s.day_index() == i
+        assert s.book.query == "" && s.book.shown.len() == bar.trips && s.book.listed.len() == bar.trips
+        let pax: u64 = 0
+        for ix in s.book.listed { pax += s.book.trips[ix].pax_count() }
+        assert pax == bar.pax && s.book.listed.contains(s.book.sel ?? NO_LINE)
+    }
+}
+
+test "la misma barra, un día vacío o un clic fuera vuelven al inicio" {
+    let s = demo_ui()
+    let all = s.book.shown.len()
+    let cam = s.cam
+    let empty: u64 = NO_DAY
+    for i in 0..s.book.bars.len() { if s.book.bars[i].trips == 0 { empty = i } }
+    let i = busy_day(s)
+    for how in 0..4u64 {
+        pick_day(mut s, i)
+        assert s.book.day is .Some
+        s.book.chosen = s.book.trips[s.book.listed[0]].uid.clone()
+        s.look()
+        wheel_map(mut s, 100.0, 100.0, -1.0)
+        match how {
+            0 => pick_day(mut s, i)
+            1 => pick_day(mut s, empty)
+            2 => reset(mut s)
+            _ => click_map(mut s, geo.P { x: -500.0, y: -500.0 })
+        }
+        assert s.book.day is .None && s.book.leg is .None && s.book.chosen.is_empty()
+        assert s.book.shown.len() == all && s.book.listed.len() == all && s.cam == cam && s.auto_cam
+    }
+    // Sin nada elegido, un clic fuera no repinta.
+    let gen = s.pulse_gen
+    reset(mut s)
+    assert s.pulse_gen == gen
+}
+
+test "un clic fuera respeta la aerolínea, la pestaña y el rango" {
+    let s = demo_ui()
+    s.book.airline = "AVIANCA"
+    s.book.tab = .All
+    s.refresh()
+    pick_day(mut s, busy_day(s))
+    for ix in s.book.listed { assert s.book.trips[ix].airline == "AVIANCA" }
+    reset(mut s)
+    assert s.book.airline == "AVIANCA" && s.book.tab == .All && s.book.range == .All
+}
+
+test "el día elegido se suelta cuando ya pasó" {
+    let s = demo_ui()
+    pick_day(mut s, busy_day(s))
+    s.book.now_co += 40 * 1440
+    s.refresh()
+    assert s.book.day is .None
+}
+
+priv fn plain(s: Ui) -> bool {
+    for l in s.lines { if l.hot { return false } }
+    for p in s.stops { if p.hot { return false } }
+    s.book.sel is .None
+}
+
+test "la vista inicial no resalta ninguna ruta ni reserva" {
+    let s = demo_ui()
+    assert plain(s) && s.lines.len() > 0
+    // Tampoco al cambiar de pestaña o de aerolínea.
+    s.book.tab = .All
+    s.book.airline = "AVIANCA"
+    s.refresh()
+    assert plain(s) && s.lines.len() > 0
+    // Una fecha o un pasajero sí abren ficha, y el clic fuera vuelve a no tener ninguna.
+    pick_day(mut s, busy_day(s))
+    assert !plain(s)
+    reset(mut s)
+    assert plain(s)
+    s.book.chosen = s.book.trips[s.book.listed[0]].uid.clone()
+    s.look()
+    assert !plain(s)
+    reset(mut s)
+    assert plain(s)
+}
+
+test "las flechas entran al listado por su extremo" {
+    let s = demo_ui()
+    step(mut s, 1)
+    assert s.book.sel == Option.Some(s.book.listed[0])
+    step(mut s, 1)
+    assert s.book.sel == Option.Some(s.book.listed[1])
+    reset(mut s)
+    step(mut s, -1)
+    assert s.book.sel == Option.Some(s.book.listed[s.book.listed.len() - 1])
+}

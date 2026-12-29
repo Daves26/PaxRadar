@@ -1,0 +1,151 @@
+/// Descarga del calendario con WinHTTP: TLS, certificados y proxy los pone Windows.
+namespace win
+
+priv const HOST: str = "calendar.google.com"
+priv const ORIGIN_LEN: u64 = 27
+priv const PREFIX: str = "https://calendar.google.com/calendar/ical/"
+priv const SUFFIX: str = "/basic.ics"
+priv const MAX_URL: u64 = 1024
+priv const READ_STEP: u64 = 262_144
+
+/// Nunca lleva la dirección ni parte de ella: es una credencial.
+@derive(Copy, Eq, Show)
+pub enum NetError {
+    BadUrl
+    Offline
+    Timeout
+    Tls
+    Status { code: u32 }
+    TooBig
+    Other { code: u32 }
+}
+
+/// Exactamente `https://calendar.google.com/calendar/ical/<...>/basic.ics`. Lista blanca de
+/// caracteres, para que no haya forma de colar otro servidor, consulta, fragmento o cabecera.
+pub fn is_calendar_url(url: str) -> bool {
+    let n = url.len()
+    if n > MAX_URL || n <= PREFIX.len() + SUFFIX.len() { return false }
+    if !url.starts_with(PREFIX) || !url.ends_with(SUFFIX) { return false }
+    let seg: u64 = 0
+    let dots: u64 = 0
+    let i = PREFIX.len()
+    while i < n {
+        let c = url.byte(i)
+        if c == '/' {
+            // Segmento vacío, "." o "..": cambiarían la ruta al normalizarse.
+            if seg == 0 || (dots == seg && seg <= 2) { return false }
+            seg = 0
+            dots = 0
+            i += 1
+        } else if c == '%' {
+            if i + 2 >= n { return false }
+            let hi = hex(url.byte(i + 1))
+            let lo = hex(url.byte(i + 2))
+            if hi > 15 || lo > 15 { return false }
+            let v = hi * 16 + lo
+            if v <= 0x20 || v >= 0x7F || v == '/' || v == '\\' || v == '.' { return false }
+            seg += 3
+            i += 3
+        } else {
+            if !path_char(c) { return false }
+            if c == '.' { dots += 1 }
+            seg += 1
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn path_char(c: u8) -> bool {
+    alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '@' || c == '+' || c == '=' || c == '!' || c == '$' || c == '&' || c == ',' || c == ':'
+}
+
+/// 255 si no es un dígito hexadecimal.
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 255 }
+}
+
+/// Bloquea hasta terminar: llámela desde un hilo de trabajo, no desde el de la interfaz.
+pub fn fetch_calendar(url: str) -> Result<Vec<u8>, NetError> needs { Sys } {
+    if !is_calendar_url(url) { return .Err(.BadUrl) }
+    // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, modo síncrono.
+    let session = Sys.http_open(wide("CheckinRadar/1.0"), 4, 0, 0, 0)
+    if session == 0 { return .Err(last_net_error()) }
+    defer Sys.http_close(session)
+    if Sys.http_timeouts(session, 10_000, 10_000, 20_000, 20_000) == 0 { return .Err(last_net_error()) }
+    // Tope a la espera de cabeceras completas (por defecto serían 90 s).
+    if !set_option(session, 7, 20_000) { return .Err(last_net_error()) }
+    // TLS 1.2 y 1.3; un Windows sin 1.3 rechaza la combinación, y entonces solo 1.2.
+    if !set_option(session, 84, 0x2800) && !set_option(session, 84, 0x800) { return .Err(last_net_error()) }
+    // Las redirecciones nunca bajan de https a http.
+    if !set_option(session, 88, 1) { return .Err(last_net_error()) }
+    // gzip y deflate; si no se pudiera activar, el servidor manda el texto sin comprimir.
+    let _ = set_option(session, 118, 3)
+
+    let conn = Sys.http_connect(session, wide(HOST), 443, 0)
+    if conn == 0 { return .Err(last_net_error()) }
+    defer Sys.http_close(conn)
+    // WINHTTP_FLAG_SECURE | WINHTTP_FLAG_ESCAPE_DISABLE: la ruta ya viene codificada.
+    let path = wide(url[ORIGIN_LEN..url.len()])
+    let req = Sys.http_request(conn, 0, path, 0, 0, 0, 0x0080_0040)
+    let opened = if req == 0 { last_net_error() } else { NetError.BadUrl }
+    std.mem.volatile_zero_slice(mut path)
+    if req == 0 { return .Err(opened) }
+    defer Sys.http_close(req)
+    // Sin cookies: la petición no debe arrastrar ni dejar estado.
+    if !set_option(req, 63, 1) { return .Err(last_net_error()) }
+
+    if Sys.http_send(req, 0, 0, 0, 0, 0, 0) == 0 { return .Err(last_net_error()) }
+    if Sys.http_receive(req, 0) == 0 { return .Err(last_net_error()) }
+    let status: u32 = 0
+    let four: u32 = 4
+    // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER.
+    if Sys.http_status(req, 0x2000_0013, 0, mut status, mut four, 0) == 0 { return .Err(last_net_error()) }
+    if status != 200 { return .Err(.Status(status)) }
+    read_body(req)
+}
+
+priv fn read_body(req: u64) -> Result<Vec<u8>, NetError> needs { Sys } {
+    let body: Vec<u8> = Vec.with_capacity_u8(READ_STEP)
+    let len: u64 = 0
+    loop {
+        // El búfer se duplica al llenarse; `len` marca lo que ya es contenido real.
+        if len == body.len() {
+            let want = if len == 0 { READ_STEP } else { len * 2 }
+            body.resize_u8(if want > MAX_BODY + 1 { MAX_BODY + 1 } else { want }, 0)
+        }
+        let end = body.len()
+        let got: u32 = 0
+        if Sys.http_read(req, mut body[len..end], (end - len).to_u32(), mut got) == 0 { return .Err(last_net_error()) }
+        if got == 0 { break }
+        len += got.to_u64()
+        if len > MAX_BODY { return .Err(.TooBig) }
+    }
+    body.truncate(len)
+    .Ok(body)
+}
+
+priv fn set_option(h: u64, option: u32, value: u32) -> bool needs { Sys } {
+    let v = value
+    Sys.http_option(h, option, mut v, 4) != 0
+}
+
+priv fn last_net_error() -> NetError needs { Sys } { net_error(Sys.last_error()) }
+
+priv fn net_error(code: u32) -> NetError {
+    match code {
+        12002 => .Timeout
+        // Nombre sin resolver, sin conexión, conexión cortada.
+        12007 | 12029 | 12030 => .Offline
+        // Certificado o canal seguro: caducado, nombre, raíz, revocación, uso, canal, fallo general.
+        12037 | 12038 | 12044 | 12045 | 12057 | 12157 | 12169 | 12170 | 12175 | 12179 => .Tls
+        _ => .Other(code)
+    }
+}

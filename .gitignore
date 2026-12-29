@@ -1,0 +1,8 @@
+# Lo genera build.ps1
+*.exe
+*.pdb
+
+# Calendarios descargados: llevan datos de pasajeros
+*.ics
+
+__pycache__/

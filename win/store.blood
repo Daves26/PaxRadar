@@ -1,0 +1,185 @@
+/// Dirección secreta y última copia del calendario, cifradas con DPAPI para el usuario actual.
+/// La dirección es una credencial y la copia trae datos de pasajeros: nada de esto toca el disco
+/// en claro, y los búferes en claro propios se ponen a cero antes de liberarse.
+namespace win
+
+priv const URL_FILE: str = "url"
+priv const CACHE_FILE: str = "cache"
+priv const MAX_BODY: u64 = 67_108_864
+/// Holgura para la envoltura de DPAPI sobre el contenido.
+priv const SEAL_SLACK: u64 = 65_536
+priv const UI_FORBIDDEN: u32 = 1
+priv const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Dirección guardada; `.None` si falta, está dañada o es de otro usuario.
+pub fn load_url() -> Option<str> needs { Sys } {
+    let .Some(dir) = data_dir() else { return .None }
+    load_url_in(dir)
+}
+
+/// Solo acepta direcciones que `is_calendar_url` admite.
+pub fn save_url(url: str) -> bool needs { Sys } {
+    let .Some(dir) = data_dir() else { return false }
+    save_url_in(dir, url)
+}
+
+/// Borra la dirección y la copia local (y sus temporales, si una escritura quedó a medias).
+/// `true` si al terminar no queda ninguna.
+pub fn forget_url() -> bool needs { Sys } {
+    let .Some(dir) = data_dir() else { return false }
+    forget_in(dir)
+}
+
+/// Último `.ics` bueno, para mostrar algo sin red.
+pub fn load_cache() -> Option<Vec<u8>> needs { Sys } {
+    let .Some(dir) = data_dir() else { return .None }
+    load_cache_in(dir)
+}
+
+pub fn save_cache(ics: [u8]) -> bool needs { Sys } {
+    let .Some(dir) = data_dir() else { return false }
+    save_cache_in(dir, ics)
+}
+
+priv fn load_url_in(dir: [u16]) -> Option<str> needs { Sys } {
+    let .Some(raw) = read_sealed(dir, URL_FILE, MAX_URL) else { return .None }
+    let text = (try raw.to_str()).ok()
+    raw.zeroize()
+    let .Some(url) = text else { return .None }
+    if is_calendar_url(url) { .Some(url) } else { .None }
+}
+
+priv fn save_url_in(dir: [u16], url: str) -> bool needs { Sys } {
+    if !is_calendar_url(url) { return false }
+    write_sealed(dir, URL_FILE, url)
+}
+
+/// DPAPI cifra a unos 15 MB/s y zstd va cientos de veces más rápido: comprimir antes es lo que
+/// hace que abrir la copia no se note.
+priv fn save_cache_in(dir: [u16], ics: [u8]) -> bool needs { Sys } {
+    if ics.len() == 0 || ics.len() > MAX_BODY { return false }
+    let packed = std.compress.zstd.compress(ics)
+    let ok = write_sealed(dir, CACHE_FILE, packed)
+    packed.zeroize()
+    ok
+}
+
+priv fn load_cache_in(dir: [u16]) -> Option<Vec<u8>> needs { Sys } {
+    let .Some(packed) = read_sealed(dir, CACHE_FILE, MAX_BODY) else { return .None }
+    let ics = (try std.compress.zstd.decompress(packed, MAX_BODY)).ok()
+    packed.zeroize()
+    ics
+}
+
+priv fn forget_in(dir: [u16]) -> bool needs { Sys } {
+    let a = remove_file(file_path(dir, URL_FILE, ".bin"))
+    let b = remove_file(file_path(dir, CACHE_FILE, ".bin"))
+    let c = remove_file(file_path(dir, URL_FILE, ".tmp"))
+    let d = remove_file(file_path(dir, CACHE_FILE, ".tmp"))
+    a && b && c && d
+}
+
+/// `%APPDATA%\CheckinRadar`, sin NUL final. Todo en UTF-16: el nombre de usuario puede llevar tildes.
+priv fn data_dir() -> Option<Vec<u16>> needs { Sys } {
+    let dir: Vec<u16> = Vec.filled(32_767, 0)
+    let n = Sys.env_var(wide("APPDATA"), mut dir, 32_767).to_u64()
+    // Una ruta relativa dejaría los archivos en cualquier carpeta: se exige `X:\` o `\\servidor`.
+    if n < 3 || n >= 32_700 { return .None }
+    let drive = dir[1] == ':' && dir[2] == '\\'
+    let unc = dir[0] == '\\' && dir[1] == '\\'
+    if !drive && !unc { return .None }
+    dir.truncate(n)
+    push_wide(mut dir, "\\CheckinRadar")
+    .Some(dir)
+}
+
+priv fn file_path(dir: [u16], stem: str, ext: str) -> Vec<u16> {
+    let p: Vec<u16> = Vec.with_capacity(dir.len() + stem.len() + ext.len() + 2)
+    for u in dir { p.push(u) }
+    p.push('\\')
+    push_wide(mut p, stem)
+    push_wide(mut p, ext)
+    p.push(0)
+    p
+}
+
+priv fn remove_file(path: [u16]) -> bool needs { Sys } {
+    if Sys.delete_file(path) != 0 { return true }
+    // 2 y 3: ni el archivo ni la carpeta existen, que es lo que se buscaba.
+    let e = Sys.last_error()
+    e == 2 || e == 3
+}
+
+/// Pone a cero y libera un bloque `LocalAlloc` que tuvo texto en claro.
+priv fn wipe_free(p: u64, n: u64) needs { Sys } {
+    if p == 0 { return }
+    Sys.zero(p, n)
+    let _ = Sys.local_free(p)
+}
+
+priv fn free_local(p: u64) needs { Sys } {
+    if p != 0 { let _ = Sys.local_free(p) }
+}
+
+/// Escribe a un temporal y lo renombra encima: un corte a mitad deja intacta la copia anterior.
+priv fn write_sealed(dir: [u16], stem: str, plain: [u8]) -> bool needs { Sys } {
+    let n = plain.len()
+    if n == 0 || n > MAX_BODY { return false }
+    let src = Sys.local_alloc(0, n)
+    if src == 0 { return false }
+    Sys.copy_in(src, plain, n)
+    let sealed = Blob {}
+    let ok = Sys.protect(Blob { size: n.to_u32(), data: src }, 0, 0, 0, 0, UI_FORBIDDEN, mut sealed) != 0
+    wipe_free(src, n)
+    if !ok || sealed.data == 0 { return false }
+    defer free_local(sealed.data)
+
+    let _ = Sys.create_dir(file_path(dir, "", ""), 0)
+    let tmp = file_path(dir, stem, ".tmp")
+    if write_blob(tmp, sealed) && Sys.move_file(tmp, file_path(dir, stem, ".bin"), 0x9) != 0 { return true }
+    let _ = Sys.delete_file(tmp)
+    false
+}
+
+priv fn write_blob(path: [u16], blob: Blob) -> bool needs { Sys } {
+    // GENERIC_WRITE, sin compartir, CREATE_ALWAYS.
+    let h = Sys.create_file(path, 0x4000_0000, 0, 0, 2, 0x80, 0)
+    if h == INVALID_HANDLE { return false }
+    let put: u32 = 0
+    let ok = Sys.write_file(h, blob.data, blob.size, mut put, 0) != 0 && put == blob.size && Sys.flush_file(h) != 0
+    Sys.close_handle(h) != 0 && ok
+}
+
+priv fn read_sealed(dir: [u16], stem: str, max_plain: u64) -> Option<Vec<u8>> needs { Sys } {
+    let sealed = read_blob(file_path(dir, stem, ".bin"), max_plain + SEAL_SLACK)
+    if sealed.data == 0 { return .None }
+    let plain = Blob {}
+    let ok = Sys.unprotect(sealed, 0, 0, 0, 0, UI_FORBIDDEN, mut plain) != 0
+    free_local(sealed.data)
+    if !ok || plain.data == 0 { return .None }
+    let n = plain.size.to_u64()
+    defer wipe_free(plain.data, n)
+    if n == 0 || n > max_plain { return .None }
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    Sys.copy_out(mut out, plain.data, n)
+    .Some(out)
+}
+
+/// Archivo completo en un bloque `LocalAlloc`; `data == 0` si no se pudo.
+priv fn read_blob(path: [u16], max: u64) -> Blob needs { Sys } {
+    // GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING.
+    let h = Sys.create_file(path, 0x8000_0000, 0x5, 0, 3, 0x80, 0)
+    if h == INVALID_HANDLE { return Blob {} }
+    defer Sys.close_handle(h)
+    let size: i64 = 0
+    if Sys.file_size(h, mut size) == 0 || size <= 0 || size.to_u64() > max { return Blob {} }
+    let n = size.to_u32()
+    let p = Sys.local_alloc(0, n.to_u64())
+    if p == 0 { return Blob {} }
+    let got: u32 = 0
+    if Sys.read_file(h, p, n, mut got, 0) == 0 || got != n {
+        free_local(p)
+        return Blob {}
+    }
+    Blob { size: n, data: p }
+}

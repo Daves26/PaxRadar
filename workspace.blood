@@ -1,0 +1,4 @@
+Workspace {
+    members: ["model", "feed", "geo", "win", "app"]
+    toolchain: "0.0.26"
+}

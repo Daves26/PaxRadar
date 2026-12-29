@@ -1,0 +1,427 @@
+namespace feed
+
+priv fn calendar(body: str) -> str {
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n${body}END:VCALENDAR\r\n"
+}
+
+priv fn event(title: str, start: str, desc: str) -> str {
+    "BEGIN:VEVENT\r\nDTSTART:$start\r\nUID:abc123@google.com\r\nDESCRIPTION:$desc\r\nSTATUS:CONFIRMED\r\nSUMMARY:$title\r\nEND:VEVENT\r\n"
+}
+
+priv fn only(title: str, start: str, desc: str) -> model.Trip fails { NotFound } {
+    let f = parse(calendar(event(title, start, desc)))
+    assert f.trips.len() == 1 && f.bad == 0
+    f.trips.get(0)?
+}
+
+/// Trayecto con el vuelo dado; el evento abre el 24 dic 2026.
+priv fn flights(desc: str) -> Vec<model.Leg> fails { NotFound } {
+    let t = only("✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BGA→PTY)", "20261224T120000", desc)?
+    t.legs.clone()
+}
+
+priv fn at(y: i64, m: i64, d: i64, hh: i64, mm: i64) -> i64 { model.civil_minutes(y, m, d, hh, mm) }
+
+priv fn assert_leg(l: model.Leg, flight: str, from: str, to: str, local: i64, co: i64) {
+    assert l.flight == flight
+    assert l.from == from
+    assert l.to == to
+    assert l.depart == local
+    assert l.depart_co == co
+}
+
+test "evento completo" {
+    let t = only("✈️ Check-in AVIANCA · PEREZ GOMEZ/ANA MARIA +2 · ABC123 (Regreso MDE→BGA)", "20261224T134700Z", "Localizador: ABC123 (Over · Loc. interno AAHZZGM)\\nVuelo: P5 7660 MDE→BGA · 25 dic 2026 08:47 (llega 09:44)\\nPasajeros: PEREZ GOMEZ/ANA MARIA\\; GOMEZ/ANA (niña)\\;\\nCheck-in: https://www.avianca.com")?
+    assert t.uid == "abc123"
+    assert t.airline == "AVIANCA"
+    assert t.holder == "PEREZ GOMEZ/ANA MARIA"
+    assert t.extra == 2
+    assert t.locator == "ABC123"
+    assert t.dir == model.Dir.Regreso
+    assert t.status == model.Status.Pending
+    assert t.route.len() == 2 && t.route[0] == "MDE" && t.route[1] == "BGA"
+    assert t.opens_co == at(2026, 12, 24, 8, 47)
+    assert t.legs.len() == 1
+    assert_leg(t.legs[0], "P5 7660", "MDE", "BGA", at(2026, 12, 25, 8, 47), at(2026, 12, 25, 8, 47))
+    assert t.departs_co == at(2026, 12, 25, 8, 47)
+    assert t.pax.len() == 2 && t.pax[0] == "PEREZ GOMEZ/ANA MARIA" && t.pax[1] == "GOMEZ/ANA (niña)"
+    assert t.source == "Over"
+    assert t.url == "https://www.avianca.com"
+    assert t.note == ""
+}
+
+test "estados en el título" {
+    let done = only("✅ Hecho · ✈️ Check-in COPA · LOPEZ/JUAN +3 · K4X6J2 (Regreso PUJ→PTY→BGA)", "20261224T120000", "")?
+    assert done.status == model.Status.Done
+    assert done.airline == "COPA" && done.extra == 3 && done.locator == "K4X6J2"
+    assert done.route.len() == 3 && done.route[1] == "PTY"
+    assert done.legs.len() == 2
+    assert_leg(done.legs[1], "", "PTY", "BGA", 0, 0)
+    assert done.departs_co == 0
+    let review = only("⛔ Revisar · ✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BOG→CUN)", "20261224T120000", "")?
+    assert review.status == model.Status.Review && review.dir == model.Dir.Ida && review.extra == 0
+    let open = only("✅ Hecho · ⚠️ Check-in YA ABIERTO · AVIANCA · RUIZ/CLARA +2 · C4FMZZ (Ida BGA→BOG→MDE)", "20261224T120000", "")?
+    assert open.status == model.Status.Done
+    assert open.airline == "AVIANCA" && open.holder == "RUIZ/CLARA" && open.extra == 2 && open.locator == "C4FMZZ"
+    let twice = only("✅ Hecho · ⛔ Revisar · ✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BOG→CUN)", "20261224T120000", "")?
+    assert twice.status == model.Status.Done
+    let bare = only("✅ ✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BOG→CUN)", "20261224T120000", "")?
+    assert bare.status == model.Status.Done && bare.airline == "COPA"
+    let last = only("✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BOG→CUN) · ⛔ Revisar", "20261224T120000", "")?
+    assert last.status == model.Status.Review
+}
+
+test "aerolíneas y origen en el título" {
+    let p = only("✈️ Check-in COPA · BERNAL/PEDRO +2 · LXMZZB (Ida BOG→CUN) · Price", "20261224T120000", "Origen: Over")?
+    assert p.source == "Price" && p.locator == "LXMZZB" && p.holder == "BERNAL/PEDRO"
+    let l = only("✈️ Check-in LATAM · ORTEGA/LUIS +4 · LA0351874ZZRC (Ida BGA→BOG→ADZ)", "20261224T120000", "")?
+    assert l.locator == "LA0351874ZZRC" && l.extra == 4 && l.airline == "LATAM"
+    for name in ["AIR FRANCE", "AIR EUROPA", "AEROMEXICO", "IBERIA", "CLIC", "WINGO"] {
+        let t = only("✈️ Check-in $name · RUIZ/CLARA · QWE12R (Ida MDE→BOG)", "20261224T120000", "")?
+        assert t.airline == name && t.holder == "RUIZ/CLARA" && t.source == ""
+    }
+}
+
+test "títulos editados a mano" {
+    let none = only("✈️ Check-in COPA · LOPEZ/JUAN +1 · (Regreso PUJ→BGA)", "20261224T120000", "Localizador: K4X6J2 (Price)")?
+    assert none.locator == "K4X6J2" && none.holder == "LOPEZ/JUAN" && none.source == "Price"
+    let gone = only("✈️ Check-in COPA · LOPEZ/JUAN +1 (Regreso PUJ→BGA)", "20261224T120000", "")?
+    assert gone.locator == "" && gone.holder == "LOPEZ/JUAN" && gone.extra == 1 && gone.route.len() == 2
+    let flat = only("✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Regreso)", "20261224T120000", "Vuelos: CM 1 PUJ→PTY 26 dic 08:00 · CM 2 PTY→BGA 26 dic 12:00")?
+    assert flat.dir == model.Dir.Regreso && flat.locator == "K4X6J2"
+    assert flat.route.len() == 3 && flat.route[0] == "PUJ" && flat.route[2] == "BGA"
+    let blank = only("✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2", "20261224T120000", "")?
+    assert blank.route.len() == 0 && blank.legs.len() == 0 && blank.locator == "K4X6J2"
+    let ascii = only("Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BGA -> BOG->CUN)", "20261224T120000", "")?
+    assert ascii.route.len() == 3
+    let short = only("Check-in", "20261224T120000", "")?
+    assert short.airline == "" && short.holder == ""
+    let nameless = only("✈️ Check-in · LOPEZ/JUAN · K4X6J2 (Ida BGA→BOG)", "20261224T120000", "")?
+    assert nameless.airline == "" && nameless.holder == "LOPEZ/JUAN"
+}
+
+test "horas de inicio" {
+    let zoned = calendar("BEGIN:VEVENT\r\nDTSTART;TZID=America/Bogota:20261231T174300\r\nUID:z@google.com\r\nSUMMARY:Check-in COPA\r\nEND:VEVENT\r\n")
+    assert parse(zoned).trips[0].opens_co == at(2026, 12, 31, 17, 43)
+    let utc = only("Check-in COPA", "20270101T024300Z", "")?
+    assert utc.opens_co == at(2026, 12, 31, 21, 43)
+    let day = calendar("BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261231\nUID:d\nSUMMARY:Check-in COPA\nEND:VEVENT\n")
+    let f = parse(day)
+    assert f.trips[0].opens_co == at(2026, 12, 31, 0, 0) && f.trips[0].uid == "d"
+    let broken = parse(calendar(event("Check-in COPA", "20261399T990000", "")))
+    assert broken.trips.len() == 0 && broken.bad == 1
+}
+
+test "vuelo suelto" {
+    let a = flights("Vuelo: P5 7665 BAQ→BGA · 03 ene 2027 17:43")?
+    assert a.len() == 1
+    assert_leg(a[0], "P5 7665", "BAQ", "BGA", at(2027, 1, 3, 17, 43), at(2027, 1, 3, 17, 43))
+    let c = flights("Vuelo: Copa BOG→CUN, 1 escala · 26 ene 2027 06:10, llega 13:03 (números de vuelo: pendientes)")?
+    assert c.len() == 1
+    assert_leg(c[0], "", "BOG", "CUN", at(2027, 1, 26, 6, 10), at(2027, 1, 26, 6, 10))
+    let untimed = flights("Vuelo: Copa BOG→CUN · 26 ene 2027, llega 13:03")?
+    assert_leg(untimed[0], "", "BOG", "CUN", 0, 0)
+}
+
+test "dos vuelos separados por punto medio" {
+    let a = flights("Vuelos: AV 9475 BGA→BOG 28 dic 2026 06:30 · AV 9522 BOG→BAQ 28 dic 09:15")?
+    assert a.len() == 2
+    assert_leg(a[0], "AV 9475", "BGA", "BOG", at(2026, 12, 28, 6, 30), at(2026, 12, 28, 6, 30))
+    assert_leg(a[1], "AV 9522", "BOG", "BAQ", at(2026, 12, 28, 9, 15), at(2026, 12, 28, 9, 15))
+}
+
+test "dos vuelos separados por punto y coma" {
+    let a = flights("Vuelos: AV 9475 BGA→BOG · 29 dic 2026 06:30\\; AV 9302 BOG→MDE · 29 dic 2026 08:55")?
+    assert a.len() == 2
+    assert_leg(a[0], "AV 9475", "BGA", "BOG", at(2026, 12, 29, 6, 30), at(2026, 12, 29, 6, 30))
+    assert_leg(a[1], "AV 9302", "BOG", "MDE", at(2026, 12, 29, 8, 55), at(2026, 12, 29, 8, 55))
+}
+
+test "sin año: de diciembre pasa a enero" {
+    let a = flights("Vuelos: CM 233 BGA→PTY 20 ene 06:51 · CM 352 PTY→PUJ 20 ene 13:57")?
+    assert a.len() == 2
+    assert_leg(a[0], "CM 233", "BGA", "PTY", at(2027, 1, 20, 6, 51), at(2027, 1, 20, 6, 51))
+    assert_leg(a[1], "CM 352", "PTY", "PUJ", at(2027, 1, 20, 13, 57), at(2027, 1, 20, 13, 57))
+    let eve = flights("Vuelo: CM 233 BGA→PTY 23 dic 06:51")?
+    assert eve[0].depart == at(2026, 12, 23, 6, 51)
+}
+
+test "hora de Colombia entre paréntesis" {
+    let a = flights("Vuelos: AV 608 SVQ→MAD 08 ene 13:25 hora Sevilla (07:25 hora Colombia) · AV 11 MAD→BOG 08 ene 16:20")?
+    assert a.len() == 2
+    assert_leg(a[0], "AV 608", "SVQ", "MAD", at(2027, 1, 8, 13, 25), at(2027, 1, 8, 7, 25))
+    assert_leg(a[1], "AV 11", "MAD", "BOG", at(2027, 1, 8, 16, 20), at(2027, 1, 8, 10, 20))
+    let b = flights("Vuelos: CM 242 PUJ→PTY · 2 feb 2027 13:51 hora local (12:51 Colombia)\\; CM 232 PTY→BGA · 2 feb 2027 18:02")?
+    assert_leg(b[0], "CM 242", "PUJ", "PTY", at(2027, 2, 2, 13, 51), at(2027, 2, 2, 12, 51))
+    assert_leg(b[1], "CM 232", "PTY", "BGA", at(2027, 2, 2, 18, 2), at(2027, 2, 2, 18, 2))
+    let c = flights("Vuelos: AV 146 GIG→BOG · 19 jun 2027 16:40 hora de Río (14:40 Colombia)\\; AV 5216 BOG→BGA · 20 jun 2027 05:25")?
+    assert_leg(c[0], "AV 146", "GIG", "BOG", at(2027, 6, 19, 16, 40), at(2027, 6, 19, 14, 40))
+    assert_leg(c[1], "AV 5216", "BOG", "BGA", at(2027, 6, 20, 5, 25), at(2027, 6, 20, 5, 25))
+    let d = flights("Vuelos: AF 1650 FLR→AMS 08 ene 06:40 hora Italia (00:40 hora Colombia) · AF 757 AMS→PTY 08 ene 11:20")?
+    assert_leg(d[0], "AF 1650", "FLR", "AMS", at(2027, 1, 8, 6, 40), at(2027, 1, 8, 0, 40))
+    assert_leg(d[1], "AF 757", "AMS", "PTY", at(2027, 1, 8, 11, 20), at(2027, 1, 8, 5, 20))
+}
+
+test "igual a la hora de Colombia y llegada al día siguiente" {
+    let a = flights("Vuelos: AM 576 CUN→MEX 21 ene 2027 14:48 hora Cancún (= hora Colombia) · AM 708 MEX→BOG 21 ene 18:40, llega 22 ene 00:30")?
+    assert a.len() == 2
+    assert_leg(a[0], "AM 576", "CUN", "MEX", at(2027, 1, 21, 14, 48), at(2027, 1, 21, 14, 48))
+    assert_leg(a[1], "AM 708", "MEX", "BOG", at(2027, 1, 21, 18, 40), at(2027, 1, 21, 19, 40))
+}
+
+test "la hora de Colombia puede caer en otro día" {
+    let a = flights("Vuelo: AF 1 CDG→BOG 9 ene 2027 02:10 (20:10 hora Colombia)")?
+    assert_leg(a[0], "AF 1", "CDG", "BOG", at(2027, 1, 9, 2, 10), at(2027, 1, 8, 20, 10))
+    let b = flights("Vuelo: AM 5 MEX→BOG 9 ene 2027 23:30 (00:30 Colombia)")?
+    assert b[0].depart_co == at(2027, 1, 10, 0, 30)
+    let c = flights("Vuelo: AV 11 MAD→BOG 8 ene 2027 16:20 hora Colombia")?
+    assert_leg(c[0], "AV 11", "MAD", "BOG", at(2027, 1, 8, 22, 20), at(2027, 1, 8, 16, 20))
+}
+
+test "horario de verano" {
+    assert zone("MAD", at(2027, 3, 28, 1, 59)) == 60 && zone("MAD", at(2027, 3, 28, 3, 0)) == 120
+    assert zone("MAD", at(2027, 10, 31, 1, 59)) == 120 && zone("MAD", at(2027, 10, 31, 3, 0)) == 60
+    assert zone("LHR", at(2027, 3, 28, 0, 59)) == 0 && zone("LIS", at(2027, 7, 1, 0, 0)) == 60
+    assert zone("MIA", at(2027, 3, 14, 1, 59)) == -300 && zone("MIA", at(2027, 3, 14, 3, 0)) == -240
+    assert zone("JFK", at(2027, 11, 7, 2, 0)) == -300
+    assert zone("SCL", at(2027, 1, 1, 0, 0)) == -180 && zone("SCL", at(2027, 6, 1, 0, 0)) == -240
+    assert zone("EZE", 30000000) == -180 && zone("PUJ", 30000000) == -240 && zone("MEX", 30000000) == -360
+    assert zone("BOG", 30000000) == -300 && zone("XXX", 30000000) == UNKNOWN
+}
+
+test "origen de la reserva" {
+    let cases: Vec<(str, str)> = [
+        ("Origen: Over (Loc. interno AAIMZZF)", "Over"),
+        ("Origen: Avianca directo", "Avianca directo"),
+        ("Origen: Price (reserva 27711827). Pagado completo.", "Price"),
+        ("Emitido directo con Avianca (correo del 3 dic)", "Avianca directo"),
+        ("Avianca directo (correo del 3 dic)", "Avianca directo"),
+        ("Wingo directo (correo del 3 dic)", "Wingo directo"),
+        ("Reserva directa Wingo (correo del 3 dic)", "Wingo directo"),
+        ("Over · Amadeus · Localizador BP8ZZB · Loc. interno AAIZZDW", "Over"),
+        ("Equipaje: maleta de mano en Avianca", ""),
+    ]
+    for c in cases {
+        let t = only("✈️ Check-in COPA · LOPEZ/JUAN · (Ida BGA→PTY)", "20261224T120000", c.0)?
+        assert t.source == c.1
+        if c.0.contains("BP8ZZB") { assert t.locator == "BP8ZZB" } else { assert t.locator == "" }
+    }
+}
+
+test "pasajeros" {
+    let title = "✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BGA→PTY)"
+    let a = only(title, "20261224T120000", "Pasajeros: LOPEZ/JUAN\\; GOMEZ/ANA (niña)")?
+    assert a.pax.len() == 2 && a.pax[1] == "GOMEZ/ANA (niña)"
+    let b = only(title, "20261224T120000", "Pasajeros: PEREZ\\, ANA MR\\; ROMO\\, LUIS MR")?
+    assert b.pax.len() == 2 && b.pax[0] == "PEREZ, ANA MR" && b.pax[1] == "ROMO, LUIS MR"
+    for key in ["Pasajera", "Pasajeras", "Pasajero"] {
+        let t = only(title, "20261224T120000", "$key: RUIZ/CLARA")?
+        assert t.pax.len() == 1 && t.pax[0] == "RUIZ/CLARA"
+    }
+    let c = only(title, "20261224T120000", "Pasajeros: LOPEZ/JUAN\\, GOMEZ/ANA")?
+    assert c.pax.len() == 2
+    let one = only(title, "20261224T120000", "Pasajera: PEREZ\\, ANA MRS")?
+    assert one.pax.len() == 1 && one.pax[0] == "PEREZ, ANA MRS"
+    let list = only(title, "20261224T120000", "Pasajeros:\\n- LOPEZ/JUAN\\n- GOMEZ/ANA\\n\\nRUIZ/OTRO")?
+    assert list.pax.len() == 2 && list.pax[0] == "LOPEZ/JUAN"
+}
+
+test "notas: manda la última" {
+    let title = "✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BGA→PTY)"
+    let a = only(title, "20261224T120000", "Falta: documento\\n[28 dic 2026 08:00 hora Colombia] Falta: no se pudo preparar\\nVerificar: nombre")?
+    assert a.note == "Falta: no se pudo preparar"
+    let b = only(title, "20261224T120000", "[27 dic 2026 08:00 hora Colombia] Preparado\\nFalta: documento\\nTarifa LIGHT")?
+    assert b.note == "Falta: documento"
+    let c = only(title, "20261224T120000", "Tarifa LIGHT\\nVerificar: nombre")?
+    assert c.note == "Verificar: nombre"
+    let long = "Falta: "
+    for _i in 0..300 { long.push("ñ") }
+    let d = only(title, "20261224T120000", long)?
+    assert d.note.len() == 399 && d.note.ends_with("ñ")
+}
+
+test "enlace solo si es https" {
+    let title = "✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BGA→PTY)"
+    assert only(title, "20261224T120000", "Check-in: https://www.copaair.com (abre 24 h antes)")?.url == "https://www.copaair.com"
+    assert only(title, "20261224T120000", "Check-in: http://www.copaair.com")?.url == ""
+    assert only(title, "20261224T120000", "Check-in: file:///c:/x.exe")?.url == ""
+}
+
+test "HTML de una edición manual" {
+    let t = only("✈️ Check-in COPA · LOPEZ/JUAN · K4X6J2 (Ida BGA→PTY)", "20261224T120000", "<b>Origen:</b>&nbsp;Over<br>Vuelo: CM 233 BGA→PTY&nbsp;· 28 dic 2026 06:51<br/>Pasajeros: LOPEZ/JUAN\\; GOMEZ/ANA<br>Check-in: <a href=\"https://www.copaair.com\">https://www.copaair.com</a><p>Falta: visa &amp\\; foto &lt;3</p>")?
+    assert t.source == "Over"
+    assert t.legs[0].flight == "CM 233" && t.departs_co == at(2026, 12, 28, 6, 51)
+    assert t.pax.len() == 2 && t.pax[1] == "GOMEZ/ANA"
+    assert t.url == "https://www.copaair.com"
+    assert t.note == "Falta: visa & foto <3"
+}
+
+test "vuelos en varios renglones y sin repetir" {
+    let a = flights("Vuelos:\\n- AV 9475 BGA→BOG · 29 dic 2026 06:30\\n- AV 9302 BOG→MDE · 29 dic 2026 08:55\\nVuelo: AV 9475 BGA→BOG · 29 dic 2026 06:30")?
+    assert a.len() == 2 && a[1].flight == "AV 9302"
+    let chain = flights("Vuelo: AV9475 BGA→BOG→MDE · 29 de diciembre de 2026 06:30")?
+    assert chain.len() == 2
+    assert_leg(chain[0], "AV 9475", "BGA", "BOG", at(2026, 12, 29, 6, 30), at(2026, 12, 29, 6, 30))
+    assert_leg(chain[1], "", "BOG", "MDE", 0, 0)
+}
+
+test "marcador del barrido" {
+    let body = event("🔖 Último barrido check-in (no borrar)", "20261228T161800", "ULTIMO_BARRIDO: 2026-12-28 16:18\\nPENDIENTES: AV K4X6J2\\, CM LXMZZB")
+    let f = parse(calendar(body))
+    assert f.trips.len() == 0 && f.bad == 0
+    assert f.last_sweep == "2026-12-28 16:18"
+    assert f.pending == "AV K4X6J2, CM LXMZZB"
+}
+
+test "cancelados, alarmas y eventos ajenos" {
+    let gone = event("Check-in COPA", "20261224T120000", "").replace("CONFIRMED", "CANCELLED")
+    let other = event("Almuerzo", "20261224T120000", "Check-in: https://x.co")
+    let alarm = "BEGIN:VEVENT\r\nDTSTART:20261224T120000\r\nUID:k@google.com\r\nSUMMARY:Check-in COPA\r\nDESCRIPTION:Falta: foto\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:Alarma\r\nDESCRIPTION:Recordatorio\r\nTRIGGER:-P0DT0H30M0S\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+    let zone = "BEGIN:VTIMEZONE\r\nTZID:America/Bogota\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+    let f = parse(calendar("$zone$gone$other$alarm"))
+    assert f.trips.len() == 1 && f.bad == 0
+    assert f.trips[0].uid == "k" && f.trips[0].airline == "COPA" && f.trips[0].note == "Falta: foto"
+}
+
+test "orden por apertura y luego uid" {
+    let one = event("Check-in COPA", "20261226T120000", "").replace("abc123", "b")
+    let two = event("Check-in COPA", "20261226T120000", "").replace("abc123", "a")
+    let three = event("Check-in COPA", "20261225T120000", "").replace("abc123", "z")
+    let f = parse(calendar("$one$two$three"))
+    assert f.trips.len() == 3 && f.trips[0].uid == "z" && f.trips[1].uid == "a" && f.trips[2].uid == "b"
+}
+
+/// Pliega cada `width` bytes sin mirar los caracteres, como puede hacer un servidor.
+priv fn folded(s: str, width: u64) -> Vec<u8> {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let col: u64 = 0
+    for c in d {
+        if c != '\r' && c != '\n' && col == width {
+            out.push_str("\r\n ")
+            col = 0
+        }
+        out.push_byte(c)
+        col = if c == '\n' { 0 } else { col + 1 }
+    }
+    out.into_vec()
+}
+
+test "plegado en cualquier byte" {
+    let desc = "Origen: Over\\nVuelos: AV 608 SVQ→MAD 08 ene 13:25 hora Sevilla (07:25 hora Colombia) · AV 11 MAD→BOG 08 ene 16:20\\nPasajeros: LOPEZ/JUAN\\; GOMEZ/ANA (niña)"
+    let whole = calendar(event("✅ Hecho · ✈️ Check-in COPA · LOPEZ/JUAN +1 · K4X6J2 (Regreso SVQ→MAD→BOG)", "20270107T132500", desc))
+    let want = parse(whole)
+    assert want.trips.len() == 1 && want.trips[0].legs.len() == 2 && want.trips[0].pax.len() == 2
+    // Desde 14: un pliegue nunca parte el nombre de la propiedad.
+    for width in 14..90 {
+        let got = parse(folded(whole, width))
+        assert got.trips.len() == 1
+        assert got.trips == want.trips
+    }
+}
+
+test "archivo cortado en cualquier punto" {
+    let a = event("✈️ Check-in COPA · LOPEZ/JUAN +1 · K4X6J2 (Ida BGA→PTY→PUJ)", "20261224T120000", "Vuelos: CM 233 BGA→PTY 20 ene 06:51 · CM 352 PTY→PUJ 20 ene 13:57\\nPasajeros: LOPEZ/JUAN")
+    let b = event("⛔ Revisar · Check-in WINGO · RUIZ/CLARA · QWE12R (Ida BOG→CUN)", "20261225T120000", "Falta: niña")
+    let whole: [u8] = calendar("$a$b")
+    let last: u64 = 0
+    for n in 0..=whole.len() {
+        let f = parse(whole[0..n])
+        assert f.trips.len() >= last && f.trips.len() <= 2 && f.bad <= 1
+        last = f.trips.len()
+    }
+    assert last == 2
+}
+
+test "entrada vacía y reconocimiento del archivo" {
+    let f = parse("")
+    assert f.trips.len() == 0 && f.bad == 0 && f.last_sweep == "" && f.pending == ""
+    assert !looks_like_ics("") && !looks_like_ics("<html>") && !looks_like_ics("BEGIN:VCAL")
+    assert looks_like_ics("BEGIN:VCALENDAR\r\n") && looks_like_ics(" \r\nBEGIN:VCALENDAR")
+    assert looks_like_ics(b"\xEF\xBB\xBFBEGIN:VCALENDAR")
+}
+
+/// Baraja trozos con forma de calendario y bytes al azar: así la basura llega hasta el fondo.
+test "basura al azar no detiene el programa" (seed: u64) {
+    let parts: Vec<str> = [
+        "BEGIN:VEVENT\r\n", "END:VEVENT\r\n", "BEGIN:VALARM\r\n", "END:VALARM\r\n", "SUMMARY:", "SUMMARY:Check-in ", "DESCRIPTION:", "\r\nDESCRIPTION:",
+        "DTSTART:20261224T120000\r\n", "DTSTART:2026", "UID:", "STATUS:", "\r\n ", "\n", "\\n", "\\", " · ", "→", "BGA→BOG", " PUJ→PTY→BGA ", " MAD→BOG ", " MEX -> CUN ", "AV 9475 ", "28 dic ", "31 dic 2026 23:59 ", "(07:25 hora Colombia)", "29 feb ",
+        "2026 ", "06:30", "(", ")", "Ida ", "Colombia", "=", "llega ", "Vuelos: ", "Pasajeros: ", "; ", ",", "[", "]", "Falta: ", "Localizador: ", "K4X6J2", "+2", "+",
+        "Check-in: https://", "<br>", "<", ">", "&amp;", "&", "ñ", "✅", "⛔", "Over", "YA ABIERTO", ":", "99", "/", "\"", " ",
+    ]
+    let x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let seen: u64 = 0
+    let legs: u64 = 0
+    for round in 0..200 {
+        let out = std.bytes.Bytes.new()
+        // La mitad de las rondas parte de un evento válido, para que la basura llegue al título y a los vuelos.
+        let framed = round % 2 == 0
+        if framed { out.push_str("BEGIN:VEVENT\r\nDTSTART:20261224T120000\r\nSUMMARY:Check-in COPA ") }
+        for i in 0..80 {
+            if framed && i == 25 { out.push_str("\r\nDESCRIPTION:Vuelos: ") }
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let r = x >> 33
+            if r % 8 == 0 {
+                out.push_byte((r >> 8).to_u8())
+            } else {
+                out.push_str(parts[(r >> 3) % parts.len()])
+            }
+        }
+        out.push_str("\r\nEND:VEVENT\r\n")
+        for t in parse(out).trips {
+            assert t.opens_co > 0
+            assert t.note.len() <= 400
+            seen += 1
+            legs += t.legs.len()
+        }
+    }
+    // Si la basura no llegara a formar trayectos, la prueba no probaría nada.
+    assert seen > 20
+    assert legs > 0
+}
+
+test "aclaraciones entre paréntesis en los pasajeros" {
+    let f = parse(calendar(event("✈️ Check-in WINGO · LOPEZ/JUAN +1 · QWE12R (Regreso BAQ→BGA)", "20261231T174300", "Vuelo: P5 7665 BAQ→BGA · 03 ene 2027 17:43\\nPasajeros: LOPEZ/JUAN (ADT)\\; RUIZ/CLARA (la ida tiene 4\\; confirmar los otros 2)")))
+    assert f.trips.len() == 1
+    let t = f.trips[0]
+    assert t.pax.len() == 2 && t.pax[0] == "LOPEZ/JUAN (ADT)" && t.pax[1] == "RUIZ/CLARA"
+}
+
+priv fn one(title: str, body: str) -> model.Trip {
+    let f = parse(calendar(event(title, "20261226T120000", body)))
+    assert f.trips.len() == 1
+    f.trips[0].clone()
+}
+
+test "zonas de otros aeropuertos" {
+    assert one("Check-in COPA · LOPEZ/ANA · QWE12R (Regreso SJO→PTY)", "Vuelo: CM 1 SJO→PTY · 28 dic 2026 14:30").departs_co == at(2026, 12, 28, 15, 30)
+    assert one("Check-in AVIANCA · LOPEZ/ANA · QWE12R (Regreso LAX→BOG)", "Vuelo: AV 1 LAX→BOG · 28 dic 2026 14:30").departs_co == at(2026, 12, 28, 17, 30)
+    assert one("Check-in IBERIA · LOPEZ/ANA · QWE12R (Ida ZRH→MAD)", "Vuelo: IB 1 ZRH→MAD · 28 dic 2026 10:00").departs_co == at(2026, 12, 28, 4, 0)
+    let t = one("Check-in KLM · LOPEZ/ANA · QWE12R (Ida XXX→MAD)", "Vuelo: KL 1 XXX→MAD · 28 dic 2026 10:00")
+    assert t.departs_co == 0 && t.legs[0].depart == at(2026, 12, 28, 10, 0)
+}
+
+test "horas de Colombia escritas de otras formas" {
+    let a = one("Check-in AVIANCA · LOPEZ/ANA · QWE12R (Regreso SVQ→MAD)", "Vuelo: AV 608 SVQ→MAD · 08 ene 2027 13:25 hora Sevilla / 07:25 hora Colombia")
+    assert a.departs_co == at(2027, 1, 8, 7, 25) && a.legs[0].depart == at(2027, 1, 8, 13, 25)
+    let b = one("Check-in AVIANCA · LOPEZ/ANA · QWE12R (Regreso MAD→BOG)", "Vuelo: AV 11 MAD→BOG · 08 ene 2027 16:20 (llegada 20:30 hora Colombia)")
+    assert b.departs_co == at(2027, 1, 8, 10, 20)
+    assert one("Check-in COPA · LOPEZ/ANA · QWE12R (Ida BOG→PTY)", "Vuelo: CM 1 BOG→PTY · 28 dic 2026 2:30 pm").departs_co == at(2026, 12, 28, 14, 30)
+    assert one("Check-in COPA · LOPEZ/ANA · QWE12R (Ida BOG→PTY)", "Vuelo: CM 1 BOG→PTY · 28 dic 2026 12:05 a. m.").departs_co == at(2026, 12, 28, 0, 5)
+}
+
+test "AM también es Aeroméxico" {
+    let t = one("Check-in AEROMEXICO · LOPEZ/ANA · QWE12R (Ida BOG→CUN)", "Vuelos: AM 709 BOG→MEX 28 dic 12:45 AM 508 MEX→CUN 28 dic 21:45")
+    assert t.departs_co == at(2026, 12, 28, 12, 45) && t.legs[1].flight == "AM 508"
+}
+
+test "una fecha de vuelo anterior a la apertura no esconde el viaje" {
+    let t = one("Check-in WINGO · LOPEZ/ANA · QWE12R (Regreso BAQ→BGA)", "Vuelo: P5 7665 BAQ→BGA · 03 ene 2026 17:43")
+    assert t.departs_co == 0 && t.note.starts_with("Revisa el evento")
+}
+
+test "qué cuenta como check-in de vuelo" {
+    assert parse(calendar(event("Check-in Hotel Mar Azul", "20261226T120000", ""))).trips.is_empty()
+    assert one("Check-In Avianca · LOPEZ/ANA · QWE12R (Ida BGA→BOG)", "Check-in: https://www.avianca.com/es, abre 24 h antes").airline == "AVIANCA"
+    assert one("CHECK-IN COPA · LOPEZ/ANA · QWE12R (Ida BGA→BOG)", "Check-in: https://www.copaair.com/x.").url == "https://www.copaair.com/x"
+}

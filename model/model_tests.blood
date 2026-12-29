@@ -1,0 +1,11 @@
+namespace model
+
+test "ida y vuelta de fechas" {
+    assert days_from_civil(1970, 1, 1) == 0
+    assert days_from_civil(2027, 1, 1) == 20819
+    let t = civil_minutes(2027, 2, 28, 23, 59)
+    let c = civil_from_minutes(t)
+    assert c.y == 2027 && c.m == 2 && c.d == 28 && c.hh == 23 && c.mm == 59 && c.wd == 0
+    let n = civil_from_minutes(t + 1)
+    assert n.m == 3 && n.d == 1 && n.hh == 0
+}

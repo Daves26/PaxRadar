@@ -1,0 +1,266 @@
+/// Sin red, sin navegador y sin portapapeles. Escribe solo en carpetas propias bajo el directorio
+/// de trabajo, nunca en `%APPDATA%\CheckinRadar`.
+namespace win
+
+priv const GOOD: str = "https://calendar.google.com/calendar/ical/persona.inventada%40example.com/private-0123456789abcdef/basic.ics"
+
+/// El nombre lleva tildes, eñe y un par suplente: el usuario de Windows puede tenerlos.
+priv fn test_dir(tag: str) -> Vec<u16> {
+    let d: Vec<u16> = []
+    push_wide(mut d, "tmp-pruebas-ñandú-日本-😀-$tag")
+    d
+}
+
+priv fn clean(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn path_of(tag: str) -> str { "tmp-pruebas-ñandú-日本-😀-$tag" }
+
+priv fn contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() > hay.len() { return false }
+    for i in 0..=hay.len() - needle.len() {
+        if hay[i..i + needle.len()].eq(needle) { return true }
+    }
+    false
+}
+
+test "is_calendar_url acepta" {
+    assert is_calendar_url(GOOD)
+    assert is_calendar_url("https://calendar.google.com/calendar/ical/es.co%23holiday%40group.v.calendar.google.com/public/basic.ics")
+    assert is_calendar_url("https://calendar.google.com/calendar/ical/x/basic.ics")
+}
+
+test "is_calendar_url rechaza" {
+    let bad = [
+        "",
+        "https://",
+        "https://calendar.google.com/calendar/ical/basic.ics",
+        "https://calendar.google.com/calendar/ical//basic.ics",
+        "https://calendar.google.com.evil.com/calendar/ical/x/basic.ics",
+        "https://calendar.google.com@evil.com/calendar/ical/x/basic.ics",
+        "https://evil.com/calendar.google.com/calendar/ical/x/basic.ics",
+        "https://user@calendar.google.com/calendar/ical/x/basic.ics",
+        "https://calendar.google.com:443/calendar/ical/x/basic.ics",
+        "https://calendar.google.com:8443/calendar/ical/x/basic.ics",
+        "http://calendar.google.com/calendar/ical/x/basic.ics",
+        "HTTPS://calendar.google.com/calendar/ical/x/basic.ics",
+        "https://Calendar.google.com/calendar/ical/x/basic.ics",
+        "https://calendar.google.com/calendar/ical/x/basic.ics ",
+        " https://calendar.google.com/calendar/ical/x/basic.ics",
+        "https://calendar.google.com/calendar/ical/x/basic.ics\n",
+        "https://calendar.google.com/calendar/ical/x\n/basic.ics",
+        "https://calendar.google.com/calendar/ical/x\r\nHost: evil.com/basic.ics",
+        "https://calendar.google.com/calendar/ical/x y/basic.ics",
+        "https://calendar.google.com/calendar/ical/x\t/basic.ics",
+        "https://calendar.google.com/calendar/ical/ñ/basic.ics",
+        "https://calendar.google.com/calendar/ical/x/../basic.ics",
+        "https://calendar.google.com/calendar/ical/x/%2e%2e/basic.ics",
+        "https://calendar.google.com/calendar/ical/x%0d%0a/basic.ics",
+        "https://calendar.google.com/calendar/ical/x%00/basic.ics",
+        "https://calendar.google.com/calendar/ical/x%2Fy/basic.ics",
+        "https://calendar.google.com/calendar/ical/x%4/basic.ics",
+        "https://calendar.google.com/calendar/ical/x%zz/basic.ics",
+        "https://calendar.google.com/calendar/ical/x\\y/basic.ics",
+        "https://calendar.google.com/calendar/ical/x?y=/basic.ics",
+        "https://calendar.google.com/calendar/ical/x#/basic.ics",
+        "https://calendar.google.com/calendar/ical/x/basic.ics?a=1",
+        "https://calendar.google.com/calendar/ical/x/basic.ics#a",
+        "https://calendar.google.com/calendar/embed?src=x/basic.ics",
+    ]
+    for u in bad { std.test.assert_eq(u, is_calendar_url(u), false) }
+}
+
+test "is_calendar_url limita el largo a 1024" {
+    let fill = 1024 - PREFIX.len() - SUFFIX.len()
+    let s = PREFIX.clone()
+    for _ in 0..fill { s.push("a") }
+    s.push(SUFFIX)
+    assert s.len() == 1024
+    assert is_calendar_url(s)
+    let t = PREFIX.clone()
+    for _ in 0..fill + 1 { t.push("a") }
+    t.push(SUFFIX)
+    assert !is_calendar_url(t)
+}
+
+test "fetch_calendar se niega sin tocar la red" {
+    provide { Sys } {
+        assert fetch_calendar("https://calendar.google.com.evil.com/calendar/ical/x/basic.ics") == .Err(.BadUrl)
+        assert fetch_calendar("") == .Err(.BadUrl)
+    }
+}
+
+test "errores de WinHTTP" {
+    assert net_error(12002) == .Timeout
+    assert net_error(12007) == .Offline
+    assert net_error(12029) == .Offline
+    assert net_error(12175) == .Tls
+    assert net_error(12038) == .Tls
+    assert net_error(5) == .Other(5)
+}
+
+test "la dirección va y vuelve cifrada" {
+    provide { Sys, std.sys.Host } {
+        let dir = test_dir("url")
+        clean(path_of("url"))
+        assert load_url_in(dir) == .None
+        assert save_url_in(dir, GOOD)
+        assert load_url_in(dir) == .Some(GOOD.clone())
+
+        let raw = std.sys.Fs.read("${path_of("url")}/url.bin")?
+        assert raw.len() > GOOD.len()
+        assert !contains(raw, std.bytes.of_str("calendar"))
+        assert !contains(raw, std.bytes.of_str("private-"))
+        let utf16: Vec<u8> = []
+        for u in wide("calendar") { if u != 0 { utf16.push_u16_le(u) } }
+        assert !contains(raw, utf16)
+        assert !std.sys.Fs.exists("${path_of("url")}/url.tmp")?
+
+        // Se reemplaza la anterior; una dirección inválida no toca lo guardado.
+        let other = "https://calendar.google.com/calendar/ical/otra/basic.ics"
+        assert save_url_in(dir, other)
+        assert !save_url_in(dir, "https://evil.com/")
+        assert load_url_in(dir) == .Some(other.clone())
+
+        assert forget_in(dir)
+        assert load_url_in(dir) == .None
+        assert forget_in(dir)
+        clean(path_of("url"))
+    }
+}
+
+test "archivos dañados dan None" {
+    provide { Sys, std.sys.Host } {
+        let dir = test_dir("roto")
+        let file = "${path_of("roto")}/url.bin"
+        clean(path_of("roto"))
+        assert save_url_in(dir, GOOD)
+        let raw = std.sys.Fs.read(file)?
+        // Un byte alterado al principio, en medio y al final.
+        let first: u64 = 0
+        for at in [first, raw.len() / 2, raw.len() - 1] {
+            let bad = raw.clone()
+            bad[at] = bad[at] ^ 0x55
+            std.sys.Fs.write(file, bad)?
+            assert load_url_in(dir) == .None
+        }
+        std.sys.Fs.write(file, raw.slice(0, raw.len() / 2))?
+        assert load_url_in(dir) == .None
+        std.sys.Fs.write(file, std.bytes.of_str(GOOD))?
+        assert load_url_in(dir) == .None
+        std.sys.Fs.write(file, [])?
+        assert load_url_in(dir) == .None
+        std.sys.Fs.write(file, raw)?
+        assert load_url_in(dir) == .Some(GOOD.clone())
+
+        // Bien cifrado, pero no es una dirección de calendario, o no es UTF-8.
+        assert write_sealed(dir, URL_FILE, std.bytes.of_str("https://evil.com/x"))
+        assert load_url_in(dir) == .None
+        assert write_sealed(dir, URL_FILE, [255, 254, 253])
+        assert load_url_in(dir) == .None
+        clean(path_of("roto"))
+    }
+}
+
+test "la copia del calendario va y vuelve" {
+    provide { Sys, std.sys.Host } {
+        let dir = test_dir("copia")
+        let file = "${path_of("copia")}/cache.bin"
+        clean(path_of("copia"))
+        assert load_cache_in(dir) == .None
+        assert !save_cache_in(dir, [])
+        let ics: Vec<u8> = []
+        ics.push_str("BEGIN:VCALENDAR\r\n")
+        let i: u64 = 0
+        while ics.len() < 3_000_000 {
+            ics.push_str("SUMMARY:Viajera Inventada ")
+            ics.push_u64(i * 2_654_435_761 % 1_000_003)
+            ics.push_str("\r\n")
+            i += 1
+        }
+        assert save_cache_in(dir, ics)
+        assert load_cache_in(dir) == .Some(ics.clone())
+        let raw = std.sys.Fs.read(file)?
+        assert !contains(raw, std.bytes.of_str("Viajera"))
+
+        // Un contenido mayor que el tope pedido se rechaza.
+        assert read_sealed(dir, CACHE_FILE, 1_000) == .None
+        // Bien cifrado pero sin comprimir: no es una copia nuestra.
+        assert write_sealed(dir, CACHE_FILE, std.bytes.of_str("BEGIN:VCALENDAR"))
+        assert load_cache_in(dir) == .None
+        raw[raw.len() / 2] = raw[raw.len() / 2] ^ 1
+        std.sys.Fs.write(file, raw)?
+        assert load_cache_in(dir) == .None
+
+        // Un solo byte.
+        assert save_cache_in(dir, [7])
+        assert load_cache_in(dir) == .Some([7])
+        clean(path_of("copia"))
+    }
+}
+
+test "guardar donde no se puede devuelve false" {
+    provide { Sys } {
+        let dir: Vec<u16> = []
+        push_wide(mut dir, "no-existe\\tampoco\\esta")
+        assert !save_url_in(dir, GOOD)
+        assert load_url_in(dir) == .None
+        assert forget_in(dir)
+    }
+}
+
+test "la carpeta de datos cuelga de APPDATA" {
+    provide { Sys } {
+        let .Some(dir) = data_dir() else { assert false }
+        let tail = wide("\\CheckinRadar")
+        let n = tail.len() - 1
+        assert dir.len() > n + 2
+        assert dir.slice(dir.len() - n, dir.len()) == tail.slice(0, n)
+    }
+}
+
+test "open_url solo https limpio" {
+    assert is_open_url("https://www.example.com/check-in?pnr=ABC123&x=%20#a")
+    provide { Sys } {
+        let bad = [
+            "", "https://", "http://example.com", "HTTPS://example.com", "file:///C:/Windows/notepad.exe",
+            "C:\\Windows\\notepad.exe", "javascript:alert(1)", "https:///x", "https://exa mple.com",
+            "https://example.com/\"x", "https://example.com/'x", "https://example.com/\n", "https://example.com/\t",
+            " https://example.com", "https://example.com ", "https://example.com/ñ", "https://example.com\\x",
+            "https://-x", "ms-settings:privacy",
+        ]
+        for u in bad { std.test.assert_eq(u, open_url(u), false) }
+    }
+}
+
+test "copy_text rechaza un NUL intermedio" {
+    provide { Sys } { assert !copy_text("AB\0CD") }
+}
+
+test "utf-16 con pares suplentes" {
+    assert wide("aé😀") == [0x61, 0xE9, 0xD83D, 0xDE00, 0]
+    assert wide("") == [0]
+}
+
+test "hora de Colombia" {
+    // 1970-01-01T05:00Z son las 00:00 en Colombia.
+    assert co_minutes((11_644_473_600 + 5 * 3600) * 10_000_000) == 0
+    assert co_minutes((11_644_473_600 + 5 * 3600 - 1) * 10_000_000) == -1
+    // 2026-01-01T04:59:59Z todavía es 31 de diciembre a las 23:59.
+    assert co_minutes((11_644_473_600 + 1_767_225_600 + 5 * 3600 - 1) * 10_000_000) == 20_454 * 1440 - 1
+    provide { Sys, std.sys.Host } {
+        let before = std.time.wall_ns() / 60_000_000_000 - 300
+        let got = now_co()
+        let after = std.time.wall_ns() / 60_000_000_000 - 300
+        assert before <= got && got <= after
+    }
+}
+
+test "now_ms no retrocede" {
+    let a = now_ms()
+    provide { Sys } { Sys.sleep(30) }
+    let b = now_ms()
+    assert b >= a + 25
+    assert b < a + 5_000
+}
